@@ -335,6 +335,23 @@ class StockfishEngine(private val context: Context) {
             }
         } catch (_: Exception) {}
 
+        // 3. Chess-API.com (POST fallback cepat jika Lichess/Stockfish.online sibuk)
+        try {
+            val conn = URL("https://chess-api.com/v1").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 2500; conn.readTimeout = 2500
+            val body = JSONObject().put("fen", fen).put("depth", depth.coerceIn(10, 16)).toString()
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode == 200) {
+                val json = JSONObject(conn.inputStream.bufferedReader().readText())
+                val mv = json.optString("move", "").ifEmpty { json.optString("lan", "") }
+                val ev = (json.optDouble("eval", 0.0) * 100.0).toInt()
+                if (mv.length >= 4) return mv.lowercase() to ev
+            }
+        } catch (_: Exception) {}
+
         return null
     }
 }

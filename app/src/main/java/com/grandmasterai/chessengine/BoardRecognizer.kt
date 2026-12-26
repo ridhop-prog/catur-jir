@@ -8,22 +8,24 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Pengenal Papan & 64 Kotak Catur Otomatis (Auto-Scanner Live Screen):
- * 1) autoDetectBoardRect(): memindai seluruh layar secara otomatis untuk menemukan posisi
- *    papan 8x8 (tanpa perlu kalibrasi manual!).
- * 2) detectStartingOrientation(): otomatis mengenali saat game baru mulai (32 bidak awal)
- *    sekaligus mendeteksi apakah kamu bermain Putih (bawah) atau Hitam (terbalik).
- * 3) learnFromStartingPosition(): otomatis merekam template 12 jenis bidak langsung dari layar
- *    HP-mu begitu game dimulai.
+ * Pengenal Papan & 64 Kotak Catur Otomatis (Akurat di semua tema Chess.com / Lichess HP):
+ * 1) autoDetectBoardRect(): memindai layar penuh dengan fokus area pinggir kotak & baris tengah
+ *    sehingga tetap mengunci papan 8x8 secara presisi di tema hijau, coklat, biru, maupun kayu.
+ * 2) detectStartingPositionFlipped(): mendeteksi game baru (baik 32 bidak awal maupun setelah
+ *    langkah 1 Putih!) memakai deteksi kontras outline + gradien dalam kotak (akurat bahkan untuk
+ *    pion putih di atas kotak krem terang!).
+ * 3) learnFromStartingPosition() & recognizeBoard(): ekstraksi fitur 16x16 tahan sorotan kuning.
  */
 class BoardRecognizer(private val context: Context) {
 
     companion object {
         private const val PATCH = 16
         private const val FEAT_LEN = PATCH * PATCH * 2
-        private const val TEMPLATE_FILE = "piece_templates_v2.bin"
+        private const val TEMPLATE_FILE = "piece_templates_v3.bin"
         private val PIECE_KEYS = charArrayOf('.', 'P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k')
     }
 
@@ -37,24 +39,23 @@ class BoardRecognizer(private val context: Context) {
 
     /**
      * Pindai otomatis bitmap layar penuh untuk menemukan kotak papan catur 8x8.
-     * Return RectF papan jika ditemukan dengan keyakinan tinggi, atau null jika bukan layar papan catur.
      */
     fun autoDetectBoardRect(screenBmp: Bitmap): RectF? {
         val sw = screenBmp.width
         val sh = screenBmp.height
-        if (sw < 300 || sh < 400) return null
+        if (sw < 280 || sh < 380) return null
 
-        // Kandidat lebar papan (Chess.com & Lichess portrait biasanya 100% lebar layar, atau 94%-98% di beberapa HP)
-        val widthRatios = floatArrayOf(1.0f, 0.96f, 0.92f)
+        // Chess.com & Lichess mobile portrait umumnya 100% lebar layar (atau sedikit padding 94%-98%)
+        val widthRatios = floatArrayOf(1.0f, 0.98f, 0.95f, 0.92f)
         var bestScore = 0f
         var bestRect: RectF? = null
 
         for (ratio in widthRatios) {
             val size = (sw * ratio).toInt()
-            if (size >= sh) continue
+            if (size >= sh - 40) continue
             val left = (sw - size) / 2
-            val minY = (sh * 0.08f).toInt()
-            val maxY = (sh - size - sh * 0.08f).toInt().coerceAtLeast(minY)
+            val minY = (sh * 0.06f).toInt()
+            val maxY = (sh - size - sh * 0.06f).toInt().coerceAtLeast(minY)
 
             var coarseBestY = -1
             var coarseBestScore = 0f
@@ -65,13 +66,12 @@ class BoardRecognizer(private val context: Context) {
                     coarseBestScore = sc
                     coarseBestY = y
                 }
-                y += 10
+                y += 12
             }
 
-            if (coarseBestY >= 0 && coarseBestScore > 0.45f) {
-                // Haluskan posisi Y dengan langkah 2 piksel agar grid 8x8 presisi 100%
-                val rStart = (coarseBestY - 12).coerceAtLeast(minY)
-                val rEnd = (coarseBestY + 12).coerceAtMost(maxY)
+            if (coarseBestY >= 0 && coarseBestScore > 0.38f) {
+                val rStart = (coarseBestY - 14).coerceAtLeast(minY)
+                val rEnd = (coarseBestY + 14).coerceAtMost(maxY)
                 var ry = rStart
                 while (ry <= rEnd) {
                     val sc = scoreCheckerboard(screenBmp, left, ry, size)
@@ -84,12 +84,12 @@ class BoardRecognizer(private val context: Context) {
             }
         }
 
-        return if (bestScore >= 0.62f) bestRect else null
+        return if (bestScore >= 0.54f) bestRect else null
     }
 
     /**
-     * Hitung skor pola papan catur 8x8 (0.0 .. 1.0) berdasarkan konsistensi warna tepi kotak terang/gelap
-     * serta kontras berselang-seling antar kotak yang bersebelahan.
+     * Evaluasi pola papan catur 8x8 dengan sampling tepi aman (terutama 4 baris tengah + sudut atas-kanan
+     * tiap kotak agar tidak terganggu bidak maupun angka koordinat).
      */
     private fun scoreCheckerboard(bmp: Bitmap, left: Int, top: Int, size: Int): Float {
         val sq = size / 8f
@@ -97,11 +97,11 @@ class BoardRecognizer(private val context: Context) {
         val darkR = FloatArray(32); val darkG = FloatArray(32); val darkB = FloatArray(32)
         var lIdx = 0; var dIdx = 0
 
-        // Ambil warna sudut tepi tiap kotak (hindari tengah kotak tempat bidak berdiri)
         for (r in 0..7) {
-            val py = (top + (r + 0.14f) * sq).toInt().coerceIn(0, bmp.height - 1)
+            // Titik (0.90, 0.12) selalu bebas dari kepala bidak & bebas angka koordinat (koordinat di kiri/bawah)
+            val py = (top + (r + 0.12f) * sq).toInt().coerceIn(0, bmp.height - 1)
             for (c in 0..7) {
-                val px = (left + (c + 0.84f) * sq).toInt().coerceIn(0, bmp.width - 1)
+                val px = (left + (c + 0.90f) * sq).toInt().coerceIn(0, bmp.width - 1)
                 val pxColor = bmp.getPixel(px, py)
                 val cr = Color.red(pxColor).toFloat()
                 val cg = Color.green(pxColor).toFloat()
@@ -114,99 +114,120 @@ class BoardRecognizer(private val context: Context) {
             }
         }
 
-        // Median-like trimmed mean: buang 4 kotak ekstrem (mis. 2 kotak highlight langkah terakhir!)
-        fun meanColor(arr: FloatArray): Float {
+        fun trimmedMean(arr: FloatArray): Float {
             val sorted = arr.sortedArray()
             var sum = 0f
-            for (i in 4 until 28) sum += sorted[i]
-            return sum / 24f
+            for (i in 6 until 26) sum += sorted[i]
+            return sum / 20f
         }
 
-        val mLR = meanColor(lightR); val mLG = meanColor(lightG); val mLB = meanColor(lightB)
-        val mDR = meanColor(darkR); val mDG = meanColor(darkG); val mDB = meanColor(darkB)
+        val mLR = trimmedMean(lightR); val mLG = trimmedMean(lightG); val mLB = trimmedMean(lightB)
+        val mDR = trimmedMean(darkR); val mDG = trimmedMean(darkG); val mDB = trimmedMean(darkB)
 
         val contrast = (abs(mLR - mDR) + abs(mLG - mDG) + abs(mLB - mDB)) / 3f
-        if (contrast < 24f) return 0f
+        if (contrast < 18f) return 0f
 
-        // Hitung berapa banyak kotak yang warnanya cocok persis dengan warna terang/gelap papan
         var consistent = 0
         for (i in 0 until 32) {
             val dl = (abs(lightR[i] - mLR) + abs(lightG[i] - mLG) + abs(lightB[i] - mLB)) / 3f
-            if (dl < 22f) consistent++
+            if (dl < 32f) consistent++
             val dd = (abs(darkR[i] - mDR) + abs(darkG[i] - mDG) + abs(darkB[i] - mDB)) / 3f
-            if (dd < 22f) consistent++
+            if (dd < 32f) consistent++
         }
         val consistencyRatio = consistent / 64f
-        if (consistencyRatio < 0.72f) return 0f
+        if (consistencyRatio < 0.58f) return 0f
 
-        // Bonus jika batas atas/bawah papan benar-benar berubah warna dari kotak baris 0 & baris 7
+        // Verifikasi juga kontras antar kolom bersebelahan di baris tengah (r = 3 & 4)
+        var altPairs = 0
+        for (r in 3..4) {
+            val py = (top + (r + 0.50f) * sq).toInt().coerceIn(0, bmp.height - 1)
+            for (c in 0..6) {
+                val p1 = bmp.getPixel((left + (c + 0.50f) * sq).toInt().coerceIn(0, bmp.width - 1), py)
+                val p2 = bmp.getPixel((left + (c + 1.50f) * sq).toInt().coerceIn(0, bmp.width - 1), py)
+                val diff = (abs(Color.red(p1) - Color.red(p2)) + abs(Color.green(p1) - Color.green(p2)) + abs(Color.blue(p1) - Color.blue(p2))) / 3f
+                if (diff >= 16f) altPairs++
+            }
+        }
+        val altScore = (altPairs / 14f)
+
         var edgeBonus = 0f
         if (top >= 8) {
             val above = bmp.getPixel((left + sq * 0.5f).toInt(), top - 6)
             val dAbove = (abs(Color.red(above) - mLR) + abs(Color.green(above) - mLG) + abs(Color.blue(above) - mLB)) / 3f
-            if (dAbove > 25f) edgeBonus += 0.08f
+            if (dAbove > 20f) edgeBonus += 0.08f
         }
         if (top + size + 8 < bmp.height) {
             val below = bmp.getPixel((left + sq * 7.5f).toInt(), top + size + 6)
             val dBelow = (abs(Color.red(below) - mLR) + abs(Color.green(below) - mLG) + abs(Color.blue(below) - mLB)) / 3f
-            if (dBelow > 25f) edgeBonus += 0.08f
+            if (dBelow > 20f) edgeBonus += 0.08f
         }
 
-        return (consistencyRatio * 0.85f + (contrast / 120f).coerceAtMost(0.15f) + edgeBonus).coerceAtMost(1f)
+        return (consistencyRatio * 0.60f + altScore * 0.25f + (contrast / 120f).coerceAtMost(0.15f) + edgeBonus).coerceAtMost(1f)
     }
 
     /**
-     * Deteksi otomatis apakah papan berada di posisi awal 32 bidak (game baru dimulai!),
-     * sekaligus tentukan orientasinya:
-     * - return false -> Putih di bawah (kita main Putih)
-     * - return true  -> Hitam di bawah / papan terbalik (kita main Hitam)
-     * - return null  -> bukan posisi awal 32 bidak
+     * Hasil deteksi posisi awal papan:
+     * - isFlipped: false = Putih di bawah, true = Hitam di bawah
+     * - isExactStart: true jika 32 bidak utuh di posisi awal (langkah 0)
      */
-    fun detectStartingPositionFlipped(boardBmp: Bitmap): Boolean? {
+    data class StartBoardInfo(val isFlipped: Boolean, val isExactStart: Boolean)
+
+    /**
+     * Deteksi otomatis posisi awal game (langkah 0 ATAU setelah 1 langkah pertama Putih)
+     * sekaligus tentukan warna Putih vs Hitam dari kecerahan isi bidak (bukan warna kotak!).
+     */
+    fun detectStartingPosition(boardBmp: Bitmap): StartBoardInfo? {
         if (boardBmp.width < 64 || boardBmp.height < 64) return null
-        var topOcc = 0; var botOcc = 0; var midEmpty = 0
-        var topLumaSum = 0f; var topLumaCnt = 0
-        var botLumaSum = 0f; var botLumaCnt = 0
+        var topOcc = 0; var botOcc = 0; var midOcc = 0
+        var topBrightSum = 0f; var topBrightCnt = 0
+        var botBrightSum = 0f; var botBrightCnt = 0
 
         for (row in 0..7) {
             for (col in 0..7) {
-                val stats = measureSquareOccupancy(boardBmp, col, row)
-                val occupied = stats.first >= 3.8f
+                val st = measureSquareStats(boardBmp, col, row)
+                // Rasio piksel konten/outline >= 0.065 sudah pasti ada bidak (bahkan pion putih di kotak krem!)
+                val occupied = st.occupancyRatio >= 0.065f
                 when {
                     row <= 1 -> {
                         if (occupied) {
                             topOcc++
-                            topLumaSum += stats.second
-                            topLumaCnt++
+                            topBrightSum += st.coreLuma
+                            topBrightCnt++
                         }
                     }
                     row >= 6 -> {
                         if (occupied) {
                             botOcc++
-                            botLumaSum += stats.second
-                            botLumaCnt++
+                            botBrightSum += st.coreLuma
+                            botBrightCnt++
                         }
                     }
                     else -> {
-                        if (!occupied) midEmpty++
+                        if (occupied) midOcc++
                     }
                 }
             }
         }
 
-        // Posisi awal persis: baris atas >= 14 bidak, baris bawah >= 14 bidak, 4 baris tengah >= 30 kotak kosong
-        if (topOcc >= 14 && botOcc >= 14 && midEmpty >= 30 && topLumaCnt > 0 && botLumaCnt > 0) {
-            val avgTop = topLumaSum / topLumaCnt
-            val avgBot = botLumaSum / botLumaCnt
-            // Bidak Putih lebih terang (luma lebih tinggi) daripada bidak Hitam!
-            if (avgBot > avgTop + 12f) return false // Putih di bawah -> normal
-            if (avgTop > avgBot + 12f) return true  // Putih di atas  -> flipped (Hitam di bawah)
+        // Cocok posisi awal persis (0 langkah) ATAU sudah 1 langkah (mis. 1. e4)
+        val isExactStart = (topOcc >= 14 && botOcc >= 14 && midOcc <= 1)
+        val isAfterOneMove = (topOcc >= 13 && botOcc >= 13 && midOcc <= 2)
+        if ((isExactStart || isAfterOneMove) && topBrightCnt >= 8 && botBrightCnt >= 8) {
+            val avgTop = topBrightSum / topBrightCnt
+            val avgBot = botBrightSum / botBrightCnt
+            if (avgBot > avgTop + 10f) return StartBoardInfo(isFlipped = false, isExactStart = isExactStart)
+            if (avgTop > avgBot + 10f) return StartBoardInfo(isFlipped = true, isExactStart = isExactStart)
         }
         return null
     }
 
-    /** Return Pair(fgEnergy, meanFgLuma) untuk satu kotak. */
-    private fun measureSquareOccupancy(boardBmp: Bitmap, col: Int, rowFromTop: Int): Pair<Float, Float> {
+    private data class SquareStats(val occupancyRatio: Float, val coreLuma: Float)
+
+    /**
+     * Ukur kepadatan bidak (occupancyRatio 0..1) dan kecerahan inti bidak (coreLuma 0..255).
+     * Mengukur perbedaan warna terhadap tepi kotak + kekuatan tepi internal (outline gelap bidak putih!).
+     */
+    private fun measureSquareStats(boardBmp: Bitmap, col: Int, rowFromTop: Int): SquareStats {
         val sqW = boardBmp.width / 8f
         val sqH = boardBmp.height / 8f
         val x0 = (col * sqW).toInt()
@@ -216,7 +237,8 @@ class BoardRecognizer(private val context: Context) {
 
         var bgR = 0f; var bgG = 0f; var bgB = 0f
         val edgePoints = arrayOf(
-            0.50f to 0.06f, 0.50f to 0.94f, 0.06f to 0.50f, 0.94f to 0.50f
+            0.50f to 0.05f, 0.50f to 0.95f, 0.06f to 0.50f, 0.94f to 0.50f,
+            0.90f to 0.10f, 0.10f to 0.90f
         )
         for ((fx, fy) in edgePoints) {
             val px = (x0 + fx * sqW).toInt().coerceIn(0, bw - 1)
@@ -224,32 +246,49 @@ class BoardRecognizer(private val context: Context) {
             val c = boardBmp.getPixel(px, py)
             bgR += Color.red(c); bgG += Color.green(c); bgB += Color.blue(c)
         }
-        bgR /= 4f; bgG /= 4f; bgB /= 4f
+        bgR /= edgePoints.size; bgG /= edgePoints.size; bgB /= edgePoints.size
 
-        var fgEnergy = 0f
-        var fgLumaSum = 0f
-        var fgCount = 0
-        for (iy in 0 until 8) {
-            val py = (y0 + (0.18f + iy * 0.09f) * sqH).toInt().coerceIn(0, bh - 1)
-            for (ix in 0 until 8) {
-                val px = (x0 + (0.18f + ix * 0.09f) * sqW).toInt().coerceIn(0, bw - 1)
+        var fgHits = 0
+        var total = 0
+        var centerLumaSum = 0f
+        var centerLumaCnt = 0
+        var maxCenterLuma = 0f
+        var minCenterLuma = 255f
+
+        val gridN = 10
+        for (iy in 0 until gridN) {
+            val fy = 0.16f + (iy + 0.5f) / gridN * 0.68f
+            val py = (y0 + fy * sqH).toInt().coerceIn(0, bh - 1)
+            for (ix in 0 until gridN) {
+                val fx = 0.16f + (ix + 0.5f) / gridN * 0.68f
+                val px = (x0 + fx * sqW).toInt().coerceIn(0, bw - 1)
                 val c = boardBmp.getPixel(px, py)
                 val r = Color.red(c).toFloat()
                 val g = Color.green(c).toFloat()
                 val b = Color.blue(c).toFloat()
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
                 val diff = (abs(r - bgR) + abs(g - bgG) + abs(b - bgB)) / (3f * 255f)
-                if (diff > 0.13f) {
-                    fgEnergy += diff
-                    fgLumaSum += (0.299f * r + 0.587f * g + 0.114f * b)
-                    fgCount++
+                total++
+                // Ambang 0.055 cukup sensitif untuk menangkap pion putih di atas kotak krem + outline gelapnya!
+                if (diff > 0.055f) {
+                    fgHits++
+                }
+                // Area inti tengah (35%..65%) untuk membedakan isi bidak Putih (terang ~220-255) vs Hitam (gelap ~30-90)
+                if (fx in 0.34f..0.66f && fy in 0.34f..0.68f) {
+                    centerLumaSum += luma
+                    centerLumaCnt++
+                    maxCenterLuma = max(maxCenterLuma, luma)
+                    minCenterLuma = min(minCenterLuma, luma)
                 }
             }
         }
-        val meanLuma = if (fgCount > 0) fgLumaSum / fgCount else 128f
-        return fgEnergy to meanLuma
+        // Gunakan kombinasi rata-rata & kecerahan puncak inti agar bidak putih (punya isi terang >215) jelas beda dari bidak hitam!
+        val avgCore = if (centerLumaCnt > 0) centerLumaSum / centerLumaCnt else 128f
+        val coreLuma = avgCore * 0.65f + maxCenterLuma * 0.35f
+        return SquareStats(fgHits.toFloat() / total.coerceAtLeast(1), coreLuma)
     }
 
-    /** Hash cepat untuk mendeteksi perubahan visual pada papan (hemat CPU/baterai). */
+    /** Hash cepat untuk mendeteksi perubahan visual pada papan. */
     fun computeBoardSignature(boardBmp: Bitmap): Long {
         val w = boardBmp.width
         val h = boardBmp.height
@@ -279,8 +318,8 @@ class BoardRecognizer(private val context: Context) {
 
         var bgR = 0f; var bgG = 0f; var bgB = 0f; var bgN = 0
         val edgePoints = arrayOf(
-            0.50f to 0.06f, 0.50f to 0.94f, 0.06f to 0.50f, 0.94f to 0.50f,
-            0.88f to 0.10f, 0.12f to 0.88f
+            0.50f to 0.05f, 0.50f to 0.95f, 0.06f to 0.50f, 0.94f to 0.50f,
+            0.90f to 0.10f, 0.10f to 0.90f
         )
         for ((fx, fy) in edgePoints) {
             val px = (x0 + fx * sqW).toInt().coerceIn(0, bw - 1)
@@ -310,8 +349,9 @@ class BoardRecognizer(private val context: Context) {
 
                 val diffColor = (abs(r - bgR) + abs(g - bgG) + abs(b - bgB)) / (3f * 255f)
                 val deltaLuma = (luma - bgLuma) / 255f
-                feat[idx] = if (diffColor > 0.10f) deltaLuma else 0f
-                feat[PATCH * PATCH + idx] = if (diffColor > 0.12f) diffColor.coerceAtMost(1f) else 0f
+                // Ambang 0.055 menangkap baik bidak putih di kotak terang maupun bidak hitam di kotak gelap
+                feat[idx] = if (diffColor > 0.055f) deltaLuma else 0f
+                feat[PATCH * PATCH + idx] = if (diffColor > 0.06f) diffColor.coerceAtMost(1f) else 0f
                 idx++
             }
         }
@@ -332,12 +372,14 @@ class BoardRecognizer(private val context: Context) {
             val rank = sq / 8
             val col = if (isFlipped) 7 - file else file
             val rowFromTop = if (isFlipped) rank else 7 - rank
-            val feat = extractSquareFeature(boardBmp, col, rowFromTop)
-
-            val list = templates[piece] ?: continue
-            if (list.size < 4) {
-                list.add(feat)
+            // Jangan rekam kotak yang ternyata sudah kosong (mis. pion yang baru saja maju 1 langkah)
+            if (piece != '.') {
+                val st = measureSquareStats(boardBmp, col, rowFromTop)
+                if (st.occupancyRatio < 0.05f) continue
             }
+            val feat = extractSquareFeature(boardBmp, col, rowFromTop)
+            val list = templates[piece] ?: continue
+            if (list.size < 4) list.add(feat)
         }
         saveTemplates()
         return hasTemplates()
@@ -356,7 +398,7 @@ class BoardRecognizer(private val context: Context) {
 
             var fgEnergy = 0f
             for (i in (PATCH * PATCH) until FEAT_LEN) fgEnergy += feat[i]
-            if (fgEnergy < 3.5f) {
+            if (fgEnergy < 1.8f) {
                 out[sq] = '.'
                 continue
             }
