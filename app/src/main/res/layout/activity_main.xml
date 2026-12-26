@@ -139,11 +139,19 @@
                 android:orientation="horizontal">
 
                 <RadioButton
-                    android:id="@+id/rbWhite"
+                    android:id="@+id/rbAuto"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:checked="true"
+                    android:text="Auto ✨"
+                    android:textColor="@color/text_primary" />
+
+                <RadioButton
+                    android:id="@+id/rbWhite"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
                     android:text="Putih ⚪"
                     android:textColor="@color/text_primary" />
 
@@ -206,7 +214,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:lineSpacingExtra="4dp"
-                android:text="1. Tekan 'Mulai Live Engine Overlay' lalu izinkan Rekam Layar.\n2. Buka aplikasi Chess.com di HP dan masuk ke papan permainan.\n3. Di bar mengambang, tekan '📐 Papan' untuk memaskan bingkai 8×8 ke papan catur (cukup 1x).\n4. Saat papan masih posisi awal 32 bidak, tekan '📸 Rekam' agar engine otomatis mengenali tema bidak HP-mu.\n5. 3 Panah (🔵 Terbaik / 💎 !! Brilian · 🟡 Biasa · 🔴 Beresiko) akan muncul live di atas papan!\n\nCatatan: Gunakan untuk latihan/analisis atau lawan komputer."
+                android:text="1. Tekan 'Mulai Live Engine Overlay' lalu izinkan Rekam Layar.\n2. Pemindai papan otomatis langsung aktif di latar belakang!\n3. Buka aplikasi Chess.com di HP dan mulai permainan.\n4. Begitu papan muncul, posisi 8×8, warna Putih/Hitam, dan 32 bidak otomatis terpindai — 3 panah ramping (🔵 Terbaik / 💎 !! Brilian · 🟡 Biasa · 🔴 Beresiko) langsung muncul!\n\n(Opsional: tombol 📐 &amp; 📸 tetap tersedia di bar mengambang bila ingin mengatur manual.)"
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>

@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvCalibrationInfo: TextView
     private lateinit var btnGrantOverlay: Button
     private lateinit var btnToggleLive: Button
+    private lateinit var rbAuto: RadioButton
     private lateinit var rbWhite: RadioButton
     private lateinit var spSpeedMode: Spinner
 
@@ -47,11 +48,12 @@ class MainActivity : AppCompatActivity() {
                 action = LiveEngineService.ACTION_START
                 putExtra(LiveEngineService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(LiveEngineService.EXTRA_RESULT_DATA, result.data)
-                putExtra(LiveEngineService.EXTRA_MY_WHITE, rbWhite.isChecked)
+                putExtra(LiveEngineService.EXTRA_AUTO_SIDE, rbAuto.isChecked)
+                putExtra(LiveEngineService.EXTRA_MY_WHITE, rbAuto.isChecked || rbWhite.isChecked)
                 putExtra(LiveEngineService.EXTRA_SPEED_MODE, selectedMode.name)
             }
             ContextCompat.startForegroundService(this, svcIntent)
-            Toast.makeText(this, "Live Engine aktif! Sekarang buka aplikasi Chess.com di HP.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Pemindai papan otomatis aktif! Buka aplikasi Chess.com di HP.", Toast.LENGTH_LONG).show()
             moveTaskToBack(true)
         } else {
             Toast.makeText(this, "Izin Tangkap Layar dibutuhkan untuk membaca papan live.", Toast.LENGTH_SHORT).show()
@@ -74,6 +76,7 @@ class MainActivity : AppCompatActivity() {
         tvCalibrationInfo = findViewById(R.id.tvCalibrationInfo)
         btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
         btnToggleLive = findViewById(R.id.btnToggleLive)
+        rbAuto = findViewById(R.id.rbAuto)
         rbWhite = findViewById(R.id.rbWhite)
         spSpeedMode = findViewById(R.id.spSpeedMode)
 
@@ -152,9 +155,8 @@ class MainActivity : AppCompatActivity() {
         val sp = getSharedPreferences(LiveEngineService.PREFS_NAME, Context.MODE_PRIVATE)
         val hasRect = sp.contains("rect_left")
         tvCalibrationInfo.text = when {
-            hasRect && rec.hasTemplates() -> "Kalibrasi Papan & Tema: Siap ✓"
-            hasRect -> "Kalibrasi Papan: Tersimpan · Tekan 📸 di awal game"
-            else -> "Kalibrasi Papan: Belum diatur (tekan 📐 saat di Chess.com)"
+            hasRect && rec.hasTemplates() -> "Pemindai Papan Otomatis: Siap ✓ (tema tersimpan)"
+            else -> "Pemindai Papan Otomatis: Aktif begitu game dimulai ✨"
         }
 
         if (LiveEngineService.isRunning) {

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Bingkai papan catur (safe zone 22..86 = 64dp x 64dp) -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M24,20 L84,20 Q88,20 88,24 L88,84 Q88,88 84,88 L24,88 Q20,88 20,84 L20,24 Q20,20 24,20 Z" />
+
+    <!-- 4x4 kotak papan catur (masing-masing 16dp x 16dp dari 22..86) -->
+    <!-- Baris 1 -->
+    <path android:fillColor="#F1F5F9" android:pathData="M22,22h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M38,22h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M54,22h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M70,22h16v16h-16z" />
+
+    <!-- Baris 2 -->
+    <path android:fillColor="#5F8D4E" android:pathData="M22,38h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M38,38h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M54,38h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M70,38h16v16h-16z" />
+
+    <!-- Baris 3 -->
+    <path android:fillColor="#F1F5F9" android:pathData="M22,54h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M38,54h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M54,54h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M70,54h16v16h-16z" />
+
+    <!-- Baris 4 -->
+    <path android:fillColor="#5F8D4E" android:pathData="M22,70h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M38,70h16v16h-16z" />
+    <path android:fillColor="#5F8D4E" android:pathData="M54,70h16v16h-16z" />
+    <path android:fillColor="#F1F5F9" android:pathData="M70,70h16v16h-16z" />
+
+    <!-- Siluet Mahkota Raja Catur di kiri bawah -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M27,76 L29,63 L35,69 L40,60 L45,69 L51,63 L53,76 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M26,78 L54,78 L54,82 L26,82 Z" />
+
+    <!-- Panah Engine Biru Tajam (ciri khas 3 panah Grandmaster AI) -->
+    <path
+        android:strokeColor="#2563EB"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M36,70 L72,34" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M78,28 L61,32 L74,45 Z" />
+
+    <!-- Aksen Panah Cyan/Brilian kecil -->
+    <path
+        android:fillColor="#06B6D4"
+        android:pathData="M78,28 L67,31 L75,39 Z" />
+</vector>
