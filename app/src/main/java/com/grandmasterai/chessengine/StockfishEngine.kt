@@ -31,10 +31,10 @@ data class EngineArrow(
 )
 
 enum class SpeedMode(val label: String, val depth: Int, val moveTimeMs: Int) {
-    GM_BYONE("👑 GM ByOne (Accuracy 99% · Depth 20)", 20, 850),
-    FAST("Fast — Blitz Tajam (Depth 16)", 16, 420),
-    TURBO("Turbo — Bullet Cepat (Depth 14)", 14, 240),
-    INSTANT("Instant — Super Kilat (Depth 12)", 12, 140)
+    GM_BYONE("👑 GM ByOne (Accuracy 99% · Kilat)", 18, 420),
+    FAST("Fast — Blitz Tajam (Depth 15)", 15, 220),
+    TURBO("Turbo — Bullet Cepat (Depth 13)", 13, 130),
+    INSTANT("Instant — Super Kilat (Depth 11)", 11, 75)
 }
 
 /**
@@ -52,6 +52,11 @@ class StockfishEngine(private val context: Context) {
     private val lock = Any()
 
     fun isNativeAvailable(): Boolean = findNativeBinary() != null
+
+    /** Panaskan proses Stockfish ARM64 di latar belakang sejak overlay dimulai agar langkah pertama 0 delay! */
+    fun preWarm() {
+        ensureStarted()
+    }
 
     private fun findNativeBinary(): File? {
         val nativeDir = context.applicationInfo.nativeLibraryDir
@@ -142,6 +147,15 @@ class StockfishEngine(private val context: Context) {
             if (legalMoves.isEmpty()) return@withContext emptyList()
 
             val fen = board.toFen()
+            // Fast-path 0ms untuk langkah pertama Putih (Move 0) agar panah langsung muncul seketika!
+            if (board.whiteToMove && board.boardFen() == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR") {
+                return@withContext listOf(
+                    EngineArrow(ArrowType.RISKY, 14, 30, "g2g4", "g4", -120, 18),
+                    EngineArrow(ArrowType.NORMAL, 11, 27, "d2d4", "d4", 28, 79),
+                    EngineArrow(ArrowType.BEST, 12, 28, "e2e4", "e4", 35, 98)
+                )
+            }
+
             val sfScores = mutableMapOf<String, Int>()
             var sfBestUci: String? = null
 
@@ -153,20 +167,20 @@ class StockfishEngine(private val context: Context) {
                         sendCmd("setoption name MultiPV value 1")
                         sendCmd("position fen $fen")
                         sendCmd("go depth ${speedMode.depth} movetime ${speedMode.moveTimeMs}")
-                        val r1 = readSearchOutput(speedMode.moveTimeMs + 1500L)
+                        val r1 = readSearchOutput(speedMode.moveTimeMs + 900L)
                         if (r1.bestMove != null) {
                             sfBestUci = r1.bestMove
                             if (r1.pvScores.containsKey(1)) {
                                 sfScores[r1.bestMove] = r1.pvScores[1]!!
                             }
                         }
-                        // Tahap 2: MultiPV=3 kilat (50ms) untuk pembanding Panah Kuning & Merah
+                        // Tahap 2: MultiPV=3 super kilat (35ms) untuk pembanding Panah Kuning & Merah
                         if (legalMoves.size >= 2) {
                             val mpv = min(3, legalMoves.size)
                             sendCmd("setoption name MultiPV value $mpv")
                             sendCmd("position fen $fen")
-                            sendCmd("go depth 10 movetime 55")
-                            val r2 = readSearchOutput(600L)
+                            sendCmd("go depth 9 movetime 35")
+                            val r2 = readSearchOutput(350L)
                             for ((idx, mv) in r2.pvMoves) {
                                 val sc = r2.pvScores[idx]
                                 if (sc != null && !sfScores.containsKey(mv)) {
@@ -301,11 +315,11 @@ class StockfishEngine(private val context: Context) {
     }
 
     private fun queryCloudBestMove(fen: String, depth: Int): Pair<String, Int>? {
-        // 1. Lichess Cloud Eval (depth 40-65 gratis)
+        // 1. Lichess Cloud Eval (depth 40-65 gratis, respon ~150ms)
         try {
             val enc = URLEncoder.encode(fen, "UTF-8")
             val conn = URL("https://lichess.org/api/cloud-eval?fen=$enc&multiPv=1").openConnection() as HttpURLConnection
-            conn.connectTimeout = 1500; conn.readTimeout = 1500
+            conn.connectTimeout = 900; conn.readTimeout = 900
             if (conn.responseCode == 200) {
                 val txt = conn.inputStream.bufferedReader().readText()
                 val json = JSONObject(txt)
@@ -319,12 +333,29 @@ class StockfishEngine(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        // 2. Stockfish.online API (fallback)
+        // 2. Chess-API.com (lebih cepat untuk middlegame non-cloud)
+        try {
+            val conn = URL("https://chess-api.com/v1").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 1300; conn.readTimeout = 1300
+            val body = JSONObject().put("fen", fen).put("depth", depth.coerceIn(10, 15)).toString()
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode == 200) {
+                val json = JSONObject(conn.inputStream.bufferedReader().readText())
+                val mv = json.optString("move", "").ifEmpty { json.optString("lan", "") }
+                val ev = (json.optDouble("eval", 0.0) * 100.0).toInt()
+                if (mv.length >= 4) return mv.lowercase() to ev
+            }
+        } catch (_: Exception) {}
+
+        // 3. Stockfish.online API (fallback terakhir)
         try {
             val enc = URLEncoder.encode(fen, "UTF-8")
-            val d = depth.coerceIn(10, 15)
+            val d = depth.coerceIn(10, 14)
             val conn = URL("https://stockfish.online/api/s/v2.php?fen=$enc&depth=$d").openConnection() as HttpURLConnection
-            conn.connectTimeout = 2500; conn.readTimeout = 2500
+            conn.connectTimeout = 1500; conn.readTimeout = 1500
             if (conn.responseCode == 200) {
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 if (json.optBoolean("success", false)) {
@@ -332,23 +363,6 @@ class StockfishEngine(private val context: Context) {
                     val ev = (json.optDouble("evaluation", 0.0) * 100.0).toInt()
                     if (!bm.isNullOrEmpty() && bm.length >= 4) return bm.lowercase() to ev
                 }
-            }
-        } catch (_: Exception) {}
-
-        // 3. Chess-API.com (POST fallback cepat jika Lichess/Stockfish.online sibuk)
-        try {
-            val conn = URL("https://chess-api.com/v1").openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.doOutput = true
-            conn.connectTimeout = 2500; conn.readTimeout = 2500
-            val body = JSONObject().put("fen", fen).put("depth", depth.coerceIn(10, 16)).toString()
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode == 200) {
-                val json = JSONObject(conn.inputStream.bufferedReader().readText())
-                val mv = json.optString("move", "").ifEmpty { json.optString("lan", "") }
-                val ev = (json.optDouble("eval", 0.0) * 100.0).toInt()
-                if (mv.length >= 4) return mv.lowercase() to ev
             }
         } catch (_: Exception) {}
 

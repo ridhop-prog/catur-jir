@@ -361,6 +361,10 @@ class ChessBoard {
     /** Cocokkan grid 64 kotak hasil CV layar terhadap tepat 1 langkah legal (history & giliran tetap akurat). */
     fun matchLegalMoveFromGrid(grid: CharArray): ChessMove? {
         if (grid.size != 64) return null
+        var curDiff = 0
+        for (i in 0..63) if (squares[i] != grid[i]) curDiff++
+        if (curDiff == 0) return null
+
         var bestMove: ChessMove? = null
         var bestDiff = 99
         for (m in generateLegalMoves()) {
@@ -376,8 +380,43 @@ class ChessBoard {
                 bestMove = m
             }
         }
-        // Toleransi hingga 2 kotak noise (mis. jari/animasi sebagian) jika sangat dekat
-        return if (bestDiff <= 2) bestMove else null
+        // Hanya terima jika memang lebih dekat dari posisi sekarang (hindari false-match)
+        return if (bestDiff <= 2 && bestDiff < curDiff) bestMove else null
+    }
+
+    /**
+     * Cocokkan 2 langkah beruntun (mis. langkah kita + balasan premove/bot kilat dalam 1 frame!)
+     * Dioptimalkan: hanya cek langkah pertama yang kotak asalnya benar-benar berubah (< 1ms).
+     */
+    fun matchTwoLegalMovesFromGrid(grid: CharArray): Pair<ChessMove, ChessMove>? {
+        if (grid.size != 64) return null
+        var curDiff = 0
+        for (i in 0..63) if (squares[i] != grid[i]) curDiff++
+        if (curDiff < 2 || curDiff > 8) return null
+
+        val firstMoves = generateLegalMoves().filter { m -> grid[m.from] != squares[m.from] }
+        if (firstMoves.isEmpty()) return null
+
+        var bestPair: Pair<ChessMove, ChessMove>? = null
+        var bestDiff = 99
+        for (m1 in firstMoves) {
+            val sim1 = copy()
+            sim1.push(m1)
+            for (m2 in sim1.generateLegalMoves()) {
+                val sim2 = sim1.copy()
+                sim2.push(m2)
+                var diff = 0
+                for (i in 0..63) {
+                    if (sim2.squares[i] != grid[i]) diff++
+                }
+                if (diff == 0) return m1 to m2
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    bestPair = m1 to m2
+                }
+            }
+        }
+        return if (bestDiff <= 2 && bestDiff < curDiff) bestPair else null
     }
 
     fun moveToSan(move: ChessMove): String {

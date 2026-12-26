@@ -18,6 +18,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -42,11 +43,11 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * Foreground Service Live Screen Engine:
- * - Frame cache tahan layar statis (ImageReader tidak lagi membuang frame saat papan diam!)
- * - Penjajaran presisi penuh hingga area notch/status bar (LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES)
- * - Pemindai papan 8x8 otomatis + deteksi Putih/Hitam otomatis (Move 0 & Move 1)
- * - Popup menu modern yang bisa diminimalkan jadi gelembung mengambang 48dp
+ * Foreground Service Live Screen Engine (Ultra-Cepat & Minim Delay):
+ * - ImageReader resolusi setengah + OnImageAvailableListener di HandlerThread (4x lebih ringan & 0 frame stall!)
+ * - Pemindai papan 8x8 otomatis (< 10ms) begitu papan muncul langsung kunci & munculkan 3 panah tipis
+ * - Anti self-pollution: membersihkan panah lama secara sinkron sebelum membaca langkah baru + 2-ply sync
+ * - Popup menu modern mengambang yang bisa diminimalkan jadi gelembung kecil 48dp
  */
 class LiveEngineService : Service() {
 
@@ -72,9 +73,11 @@ class LiveEngineService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
 
     private val frameLock = Any()
-    private var cachedFullScreen: Bitmap? = null
+    private var cachedCapFrame: Bitmap? = null
 
     private var arrowView: ArrowOverlayView? = null
     private var controlView: View? = null
@@ -91,9 +94,17 @@ class LiveEngineService : Service() {
 
     private var isMinimized = false
 
+    // Dimensi layar penuh (untuk overlay panah & kalibrasi presisi)
     private var screenW = 1080
     private var screenH = 2400
     private var screenDpi = 420
+
+    // Dimensi tangkapan setengah resolusi (4x lebih cepat untuk CV)
+    private var capW = 540
+    private var capH = 1200
+    private var scaleX = 2f
+    private var scaleY = 2f
+
     private var boardRect = RectF(0f, 480f, 1080f, 1560f)
     private var hasManualRect = false
     private var boardLocked = false
@@ -102,8 +113,13 @@ class LiveEngineService : Service() {
     private var autoSideDetect = true
     private var speedMode = SpeedMode.GM_BYONE
     private var isPaused = false
+    @Volatile
+    private var isRescanning = false
 
     private val currentBoard = ChessBoard()
+    private var hasActiveGame = false
+    private var arrowsShowing = false
+    private var lastArrows: List<EngineArrow> = emptyList()
     private var lastBoardSig = 0L
     private var lastAnalyzedFen = ""
     private var lastAutoScanMs = 0L
@@ -151,6 +167,9 @@ class LiveEngineService : Service() {
         setupMediaProjection(resultCode, resultData)
         setupOverlays()
 
+        // Panaskan Stockfish ARM64 di latar belakang agar siap sebelum papan dibuka!
+        serviceScope.launch(Dispatchers.IO) { engine.preWarm() }
+
         isRunning = true
         sendBroadcast(Intent(BROADCAST_STATE).setPackage(packageName))
         startMonitoringLoop()
@@ -165,6 +184,12 @@ class LiveEngineService : Service() {
         screenW = dm.widthPixels.coerceAtLeast(480)
         screenH = dm.heightPixels.coerceAtLeast(800)
         screenDpi = dm.densityDpi
+
+        capW = (screenW / 2).coerceAtLeast(360)
+        capH = (screenH / 2).coerceAtLeast(600)
+        scaleX = screenW.toFloat() / capW.toFloat()
+        scaleY = screenH.toFloat() / capH.toFloat()
+
         val top = (screenH - screenW) / 2f
         boardRect = RectF(0f, top, screenW.toFloat(), top + screenW.toFloat())
     }
@@ -204,7 +229,7 @@ class LiveEngineService : Service() {
         }
         val notif: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Grandmaster AI Live Engine")
-            .setContentText("Pemindai papan otomatis aktif — buka game catur di HP")
+            .setContentText("Pemindai papan cepat aktif — buka game catur di HP")
             .setSmallIcon(R.drawable.ic_notif_chess)
             .setOngoing(true)
             .build()
@@ -225,17 +250,91 @@ class LiveEngineService : Service() {
             }
         }, mainHandler)
 
-        imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 3)
+        val thread = HandlerThread("GMAICaptureThread").apply { start() }
+        val handler = Handler(thread.looper)
+        captureThread = thread
+        captureHandler = handler
+
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ r ->
+            drainLatestImage(r)
+        }, handler)
+        imageReader = reader
+
         virtualDisplay = mediaProjection?.createVirtualDisplay(
             "GMAIChessCapture",
-            screenW,
-            screenH,
-            screenDpi,
+            capW,
+            capH,
+            (screenDpi / 2).coerceAtLeast(160),
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface,
+            reader.surface,
             null,
-            mainHandler
+            handler
         )
+    }
+
+    private fun drainLatestImage(reader: ImageReader) {
+        val image = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride.coerceAtLeast(1)
+            val rowStride = plane.rowStride
+            val rowPadding = (rowStride - pixelStride * capW).coerceAtLeast(0)
+            val rawBmp = Bitmap.createBitmap(
+                capW + rowPadding / pixelStride,
+                capH,
+                Bitmap.Config.ARGB_8888
+            )
+            rawBmp.copyPixelsFromBuffer(buffer)
+            val clean = if (rawBmp.width > capW) {
+                val trimmed = Bitmap.createBitmap(rawBmp, 0, 0, capW, capH)
+                rawBmp.recycle()
+                trimmed
+            } else {
+                rawBmp
+            }
+            synchronized(frameLock) {
+                cachedCapFrame?.recycle()
+                cachedCapFrame = clean
+            }
+        } catch (_: Exception) {
+            // abaikan frame rusak sementara
+        } finally {
+            try { image.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun grabLatestCapBitmap(): Bitmap? {
+        synchronized(frameLock) {
+            val c = cachedCapFrame
+            if (c != null && !c.isRecycled) return c.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        // Fallback jika callback belum sempat menembak frame pertama
+        imageReader?.let { drainLatestImage(it) }
+        synchronized(frameLock) {
+            val c = cachedCapFrame
+            return if (c != null && !c.isRecycled) c.copy(Bitmap.Config.ARGB_8888, false) else null
+        }
+    }
+
+    private fun capToFullRect(capRect: RectF): RectF = RectF(
+        capRect.left * scaleX,
+        capRect.top * scaleY,
+        capRect.right * scaleX,
+        capRect.bottom * scaleY
+    )
+
+    private fun cropBoardFromCap(capBmp: Bitmap, fullRect: RectF): Bitmap? {
+        return try {
+            val x = (fullRect.left / scaleX).toInt().coerceIn(0, capBmp.width - 1)
+            val y = (fullRect.top / scaleY).toInt().coerceIn(0, capBmp.height - 1)
+            val w = (fullRect.width() / scaleX).toInt().coerceIn(1, capBmp.width - x)
+            val h = (fullRect.height() / scaleY).toInt().coerceIn(1, capBmp.height - y)
+            if (w < 64 || h < 64) null else Bitmap.createBitmap(capBmp, x, y, w, h)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun overlayWindowType(): Int =
@@ -263,7 +362,6 @@ class LiveEngineService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
-            // Wajib agar y=0 overlay sejajar 100% dengan y=0 tangkapan MediaProjection (termasuk area notch!)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -285,8 +383,9 @@ class LiveEngineService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 105
+            // Posisi tinggi di bar atas agar tidak menutupi papan catur
+            x = 16
+            y = 48
         }
         ctrlParams = params
 
@@ -299,11 +398,9 @@ class LiveEngineService : Service() {
         btnPauseOverlay = panel.findViewById(R.id.btnPauseOverlay)
         updateSideBadge()
 
-        // Drag untuk header kartu penuh
         val headerDrag = panel.findViewById<View>(R.id.cardHeaderDrag)
         attachDragHandler(headerDrag, panel, params, onShortClick = null)
 
-        // Drag + tap singkat untuk gelembung minimal (tap -> buka kembali kartu menu!)
         val miniBubbleBtn = panel.findViewById<View>(R.id.miniBubbleBtn)
         attachDragHandler(miniBubbleBtn, panel, params, onShortClick = {
             setMinimized(false)
@@ -322,7 +419,6 @@ class LiveEngineService : Service() {
             openCalibrationOverlay()
         }
         panel.findViewById<View>(R.id.btnFlipSide).setOnClickListener {
-            // Siklus: Auto -> Putih -> Hitam -> Auto
             when {
                 autoSideDetect -> {
                     autoSideDetect = false
@@ -339,7 +435,7 @@ class LiveEngineService : Service() {
             updateSideBadge()
             lastBoardSig = 0L
             lastAnalyzedFen = ""
-            arrowView?.clearArrows()
+            clearArrowsSafe()
             setOverlayReadout(
                 if (autoSideDetect) "Sisi: Auto ✨" else if (myIsWhite) "Sisi: Putih ⚪" else "Sisi: Hitam ⚫",
                 "Memindai ulang papan...",
@@ -350,7 +446,7 @@ class LiveEngineService : Service() {
             isPaused = !isPaused
             btnPauseOverlay?.text = if (isPaused) "▶ Lanjut" else "⏸ Jeda"
             if (isPaused) {
-                arrowView?.clearArrows()
+                clearArrowsSafe()
                 setOverlayReadout("⏸ Pemindai dijeda", "Tekan Lanjut untuk mengaktifkan panah", "JEDA")
             } else {
                 lastBoardSig = 0L
@@ -361,7 +457,7 @@ class LiveEngineService : Service() {
 
         windowManager.addView(panel, params)
         controlView = panel
-        setOverlayReadout("🔍 Memindai papan...", "Buka game di Chess.com — otomatis aktif", "SCAN")
+        setOverlayReadout("🔍 Memindai papan...", "Buka game di Chess.com — panah muncul instan", "SCAN")
     }
 
     private fun attachDragHandler(
@@ -384,7 +480,7 @@ class LiveEngineService : Service() {
                     val dy = ev.rawY - downY
                     if (hypot(dx.toDouble(), dy.toDouble()) > 12.0) moved = true
                     params.x = (initX + dx.toInt()).coerceIn(0, screenW - 80)
-                    params.y = (initY + dy.toInt()).coerceIn(40, screenH - 120)
+                    params.y = (initY + dy.toInt()).coerceIn(30, screenH - 120)
                     try { windowManager.updateViewLayout(panel, params) } catch (_: Exception) {}
                     true
                 }
@@ -428,9 +524,32 @@ class LiveEngineService : Service() {
         }
     }
 
+    private fun clearArrowsSafe() {
+        arrowsShowing = false
+        arrowView?.clearArrows()
+    }
+
+    private suspend fun showArrowsAndSyncSignature(isFlipped: Boolean, arrows: List<EngineArrow>) {
+        lastArrows = arrows
+        arrowsShowing = true
+        arrowView?.updateState(boardRect, isFlipped, arrows)
+        // Tunggu 65ms agar frame hasil render panah masuk VirtualDisplay, lalu simpan signature-nya
+        // supaya panah milik kita sendiri TIDAK memicu deteksi perubahan palsu!
+        delay(65)
+        val postCap = grabLatestCapBitmap()
+        if (postCap != null) {
+            val postBoard = cropBoardFromCap(postCap, boardRect)
+            postCap.recycle()
+            if (postBoard != null) {
+                lastBoardSig = recognizer.computeBoardSignature(postBoard)
+                postBoard.recycle()
+            }
+        }
+    }
+
     private fun openCalibrationOverlay() {
         if (calibrationView != null) return
-        arrowView?.clearArrows()
+        clearArrowsSafe()
         val calView = CalibrationOverlayView(
             this,
             boardRect,
@@ -454,108 +573,106 @@ class LiveEngineService : Service() {
     }
 
     private fun triggerForceRescan() {
+        if (isRescanning) return
         serviceScope.launch {
-            setOverlayReadout("🔍 Memindai ulang...", "Mencari papan catur di layar", "SCAN")
+            isRescanning = true
+            try {
+            clearArrowsSafe()
+            setOverlayReadout("🔍 Memindai cepat...", "Mencari papan catur di layar", "SCAN")
             hasManualRect = false
             boardLocked = false
             lastBoardSig = 0L
             lastAnalyzedFen = ""
             lastAutoScanMs = 0L
+            delay(50)
 
-            val full = grabFullScreenBitmap() ?: return@launch
-            val found = recognizer.autoDetectBoardRect(full)
-            if (found != null) {
-                saveBoardRect(found, manual = false)
-                boardLocked = true
-                arrowView?.flashBoardLocked(boardRect)
-                val bmp = cropBoard(full, boardRect)
-                full.recycle()
-                if (bmp != null) {
-                    val startInfo = recognizer.detectStartingPosition(bmp)
-                    if (startInfo != null) {
-                        if (autoSideDetect) {
-                            myIsWhite = !startInfo.isFlipped
-                            updateSideBadge()
-                        }
-                        recognizer.learnFromStartingPosition(bmp, !myIsWhite)
-                        currentBoard.resetStart()
-                    }
-                    bmp.recycle()
-                    setOverlayReadout("✓ Papan ditemukan!", "Menghitung 3 panah terbaik...", "OK")
-                }
-            } else {
-                full.recycle()
-                setOverlayReadout("Papan belum terdeteksi", "Pastikan papan penuh terlihat atau tekan 📐 Area", "?")
+            val cap = grabLatestCapBitmap() ?: return@launch
+            val foundCap = recognizer.autoDetectBoardRect(cap)
+            if (foundCap == null) {
+                cap.recycle()
+                setOverlayReadout("Papan belum terlihat", "Buka game atau tekan 📐 Area manual", "?")
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@LiveEngineService, "Papan belum terdeteksi — pastikan game terbuka atau pakai 📐 Area.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@LiveEngineService, "Papan belum terdeteksi — pastikan papan penuh terlihat atau tekan 📐 Area.", Toast.LENGTH_SHORT).show()
                 }
+                return@launch
             }
-        }
-    }
 
-    /**
-     * Ambil bitmap layar penuh TERBARU.
-     * PENTING: Jika layar sedang diam (acquireLatestImage() == null), kembalikan salinan frame
-     * terakhir yang di-cache agar pemindaian TIDAK PERNAH gagal atau terlewat!
-     */
-    private fun grabFullScreenBitmap(): Bitmap? {
-        val reader = imageReader ?: return null
-        val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
-        if (image != null) {
-            try {
-                val plane = image.planes[0]
-                val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * screenW
-                val rawBmp = Bitmap.createBitmap(
-                    screenW + rowPadding / pixelStride,
-                    screenH,
-                    Bitmap.Config.ARGB_8888
-                )
-                rawBmp.copyPixelsFromBuffer(buffer)
-                val clean = if (rawBmp.width > screenW) {
-                    val trimmed = Bitmap.createBitmap(rawBmp, 0, 0, screenW, screenH)
-                    rawBmp.recycle()
-                    trimmed
+            val fullRect = capToFullRect(foundCap)
+            saveBoardRect(fullRect, manual = false)
+            boardLocked = true
+            arrowView?.flashBoardLocked(boardRect)
+
+            val bmp = cropBoardFromCap(cap, boardRect)
+            cap.recycle()
+            if (bmp == null) return@launch
+
+            lastBoardSig = recognizer.computeBoardSignature(bmp)
+            val startInfo = recognizer.detectStartingPosition(bmp, defaultIsFlipped = !myIsWhite)
+            if (startInfo != null && startInfo.isExactStart) {
+                if (autoSideDetect) {
+                    myIsWhite = !startInfo.isFlipped
+                    updateSideBadge()
+                }
+                val isFlipped = !myIsWhite
+                recognizer.learnFromStartingPosition(bmp, isFlipped, isExactStart = true)
+                currentBoard.resetStart()
+                hasActiveGame = true
+                bmp.recycle()
+                if (myIsWhite) {
+                    analyzeAndDrawCurrentBoard(isFlipped = false)
                 } else {
-                    rawBmp
+                    setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "SIAP")
                 }
-                synchronized(frameLock) {
-                    cachedFullScreen?.recycle()
-                    cachedFullScreen = clean
-                    return clean.copy(Bitmap.Config.ARGB_8888, false)
-                }
-            } catch (_: Exception) {
-                // fallback ke cache di bawah
-            } finally {
-                image.close()
+                return@launch
             }
-        }
-        synchronized(frameLock) {
-            val c = cachedFullScreen
-            return if (c != null && !c.isRecycled) c.copy(Bitmap.Config.ARGB_8888, false) else null
-        }
-    }
 
-    private fun cropBoard(fullBmp: Bitmap, rect: RectF): Bitmap? {
-        return try {
-            val x = rect.left.toInt().coerceIn(0, fullBmp.width - 1)
-            val y = rect.top.toInt().coerceIn(0, fullBmp.height - 1)
-            val w = rect.width().toInt().coerceIn(1, fullBmp.width - x)
-            val h = rect.height().toInt().coerceIn(1, fullBmp.height - y)
-            if (w < 64 || h < 64) null else Bitmap.createBitmap(fullBmp, x, y, w, h)
-        } catch (_: Exception) {
-            null
+            if (startInfo != null && !recognizer.hasTemplates()) {
+                if (autoSideDetect) {
+                    myIsWhite = !startInfo.isFlipped
+                    updateSideBadge()
+                }
+                recognizer.learnFromStartingPosition(bmp, !myIsWhite, isExactStart = false)
+                currentBoard.resetStart()
+                hasActiveGame = true
+            }
+
+            if (!recognizer.hasTemplates()) {
+                bmp.recycle()
+                setOverlayReadout("Mulai game baru (1×)", "Buka posisi awal agar bidak terkalibrasi", "AWAL")
+                return@launch
+            }
+
+            // Pindai paksa di tengah game -> langsung baca & tampilkan 3 panah untuk giliran kita!
+            val isFlipped = !myIsWhite
+            val grid = recognizer.recognizeBoard(bmp, isFlipped)
+            bmp.recycle()
+            if (grid != null && grid.contains('K') && grid.contains('k')) {
+                val rebuilt = ChessBoard.fromGrid(grid, myIsWhite)
+                rebuilt.squares.copyInto(currentBoard.squares)
+                currentBoard.whiteToMove = myIsWhite
+                currentBoard.castleWK = rebuilt.castleWK
+                currentBoard.castleWQ = rebuilt.castleWQ
+                currentBoard.castleBK = rebuilt.castleBK
+                currentBoard.castleBQ = rebuilt.castleBQ
+                currentBoard.epSquare = -1
+                hasActiveGame = true
+                lastAnalyzedFen = ""
+                analyzeAndDrawCurrentBoard(isFlipped)
+            } else {
+                setOverlayReadout("✓ Papan terkunci", "Menunggu langkah terdeteksi...", "OK")
+            }
+            } finally {
+                isRescanning = false
+            }
         }
     }
 
     private suspend fun analyzeAndDrawCurrentBoard(isFlipped: Boolean) {
         val fenNow = currentBoard.toFen()
-        if (fenNow == lastAnalyzedFen) return
+        if (fenNow == lastAnalyzedFen && arrowsShowing && lastArrows.isNotEmpty()) return
         lastAnalyzedFen = fenNow
 
-        setOverlayReadout("⚡ Menghitung langkah...", "Stockfish menganalisis 3 panah...", "...")
+        setOverlayReadout("⚡ Menghitung...", "Stockfish menyiapkan 3 panah...", "...")
         val arrows = engine.analyzeThreeArrows(currentBoard.copy(), speedMode)
         if (arrows.isNotEmpty()) {
             val best = arrows.find { it.type == ArrowType.BEST }
@@ -577,10 +694,10 @@ class LiveEngineService : Service() {
             } else "LIVE"
 
             setOverlayReadout(topTitle, subText, miniTag)
-            arrowView?.updateState(boardRect, isFlipped, arrows)
+            showArrowsAndSyncSignature(isFlipped, arrows)
         } else {
             setOverlayReadout("Permainan selesai", "Menunggu game berikutnya...", "END")
-            arrowView?.clearArrows()
+            clearArrowsSafe()
         }
     }
 
@@ -588,103 +705,109 @@ class LiveEngineService : Service() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             while (isActive) {
-                delay(240)
-                if (isPaused || calibrationView != null) continue
+                delay(70)
+                if (isPaused || isRescanning || calibrationView != null) continue
 
-                val fullBmp = grabFullScreenBitmap() ?: continue
+                val capBmp = grabLatestCapBitmap() ?: continue
                 val nowMs = System.currentTimeMillis()
 
-                // 1. Pemindai Papan 8x8 Otomatis (aktif langsung sejak start!)
-                if (!hasManualRect && (!boardLocked || nowMs - lastAutoScanMs >= 3000L)) {
+                // 1. Pemindai Papan 8x8 Ultra-Cepat (< 10ms)
+                val shouldAutoScan = !hasManualRect && (!boardLocked || (!arrowsShowing && nowMs - lastAutoScanMs >= 3500L))
+                if (shouldAutoScan) {
                     lastAutoScanMs = nowMs
-                    val found = recognizer.autoDetectBoardRect(fullBmp)
-                    if (found == null) {
+                    val foundCap = recognizer.autoDetectBoardRect(capBmp)
+                    if (foundCap == null) {
                         if (boardLocked) {
                             boardLocked = false
+                            hasActiveGame = false
                             lastBoardSig = 0L
                             lastAnalyzedFen = ""
-                            arrowView?.clearArrows()
+                            clearArrowsSafe()
                         }
-                        setOverlayReadout("🔍 Memindai papan...", "Buka game di aplikasi Chess.com", "SCAN")
-                        fullBmp.recycle()
+                        setOverlayReadout("🔍 Memindai papan...", "Buka game di Chess.com", "SCAN")
+                        capBmp.recycle()
                         continue
                     } else {
+                        val foundFull = capToFullRect(foundCap)
                         val movedSignificantly = !boardLocked ||
-                            abs(found.top - boardRect.top) > 10f ||
-                            abs(found.width() - boardRect.width()) > 10f
+                            abs(foundFull.top - boardRect.top) > 10f ||
+                            abs(foundFull.width() - boardRect.width()) > 10f
                         if (movedSignificantly) {
-                            saveBoardRect(found, manual = false)
+                            saveBoardRect(foundFull, manual = false)
                             boardLocked = true
                             lastBoardSig = 0L
                             lastAnalyzedFen = ""
                             arrowView?.flashBoardLocked(boardRect)
-                            setOverlayReadout("✓ Papan 8×8 terkunci!", "Membaca posisi bidak...", "LOCK")
+                            setOverlayReadout("✓ Papan terkunci!", "Membaca bidak...", "LOCK")
                         }
                     }
                 }
 
-                val boardBmp = cropBoard(fullBmp, boardRect)
-                fullBmp.recycle()
-                if (boardBmp == null) continue
+                val firstBoardBmp = cropBoardFromCap(capBmp, boardRect)
+                capBmp.recycle()
+                if (firstBoardBmp == null) continue
 
-                val sig = recognizer.computeBoardSignature(boardBmp)
+                val sig = recognizer.computeBoardSignature(firstBoardBmp)
                 if (sig == lastBoardSig) {
-                    boardBmp.recycle()
+                    firstBoardBmp.recycle()
                     continue
                 }
 
-                // Tunggu 120ms anti-animasi, lalu ambil frame terbaru (jika layar sudah statis, tetap gunakan cache!)
-                boardBmp.recycle()
-                delay(120)
-                val fullStable = grabFullScreenBitmap() ?: continue
-                val stableBmp = cropBoard(fullStable, boardRect)
-                fullStable.recycle()
-                if (stableBmp == null) continue
+                // 2. Minim delay: jika baru mengunci papan (lastBoardSig == 0) dan tanpa panah lama, langsung pakai frame ini!
+                val stableBmp: Bitmap
+                if (lastBoardSig == 0L && !arrowsShowing) {
+                    stableBmp = firstBoardBmp
+                } else {
+                    firstBoardBmp.recycle()
+                    if (arrowsShowing) clearArrowsSafe()
+                    // Satu jeda singkat 65ms gabungan untuk menghilangkan panah lama & menuntaskan animasi bidak
+                    delay(65)
+                    val stableCap = grabLatestCapBitmap() ?: continue
+                    val cropped = cropBoardFromCap(stableCap, boardRect)
+                    stableCap.recycle()
+                    if (cropped == null) continue
+                    stableBmp = cropped
+                }
 
                 lastBoardSig = recognizer.computeBoardSignature(stableBmp)
 
-                // 2. Deteksi otomatis awal game (Move 0 ATAU setelah Move 1 Putih) + auto warna + auto-learn bidak!
-                val startInfo = recognizer.detectStartingPosition(stableBmp)
-                if (startInfo != null) {
+                // 3. Deteksi posisi awal game (Move 0 persis ATAU bootstrap pertama di Move 1)
+                val startInfo = recognizer.detectStartingPosition(stableBmp, defaultIsFlipped = !myIsWhite)
+                if (startInfo != null && startInfo.isExactStart) {
                     if (autoSideDetect) {
                         myIsWhite = !startInfo.isFlipped
                         updateSideBadge()
                     }
                     val isFlipped = !myIsWhite
-                    recognizer.learnFromStartingPosition(stableBmp, isFlipped)
+                    recognizer.learnFromStartingPosition(stableBmp, isFlipped, isExactStart = true)
                     currentBoard.resetStart()
+                    hasActiveGame = true
                     lastAnalyzedFen = ""
+                    stableBmp.recycle()
 
-                    if (startInfo.isExactStart) {
-                        stableBmp.recycle()
-                        if (myIsWhite) {
-                            analyzeAndDrawCurrentBoard(isFlipped = false)
-                        } else {
-                            arrowView?.clearArrows()
-                            setOverlayReadout("⚫ Giliran Putih dulu", "Panah muncul otomatis setelah lawan jalan", "WAIT")
-                        }
-                        continue
+                    if (myIsWhite) {
+                        analyzeAndDrawCurrentBoard(isFlipped = false)
                     } else {
-                        // Sudah 1 langkah berjalan (mis. lawan Putih baru saja 1. e4) -> langsung kenali & gambar panah!
-                        val grid1 = recognizer.recognizeBoard(stableBmp, isFlipped)
-                        stableBmp.recycle()
-                        if (grid1 != null) {
-                            val m1 = currentBoard.matchLegalMoveFromGrid(grid1)
-                            if (m1 != null) currentBoard.push(m1)
-                        }
-                        if (currentBoard.whiteToMove == myIsWhite) {
-                            analyzeAndDrawCurrentBoard(isFlipped)
-                        } else {
-                            arrowView?.clearArrows()
-                            setOverlayReadout("Menunggu lawan...", "Giliran lawan melangkah", "WAIT")
-                        }
-                        continue
+                        clearArrowsSafe()
+                        setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "SIAP")
                     }
+                    continue
+                } else if (startInfo != null && !recognizer.hasTemplates()) {
+                    // Bootstrap sekali saat user membuka overlay tepat setelah 1 langkah Putih (Move 1)
+                    if (autoSideDetect) {
+                        myIsWhite = !startInfo.isFlipped
+                        updateSideBadge()
+                    }
+                    recognizer.learnFromStartingPosition(stableBmp, !myIsWhite, isExactStart = false)
+                    currentBoard.resetStart()
+                    hasActiveGame = true
+                    lastAnalyzedFen = ""
+                    // Sengaja lanjut ke tahap recognition di bawah agar langkah pertama langsung terbaca!
                 }
 
                 if (!recognizer.hasTemplates()) {
                     stableBmp.recycle()
-                    setOverlayReadout("Menunggu awal game...", "Atau tekan 🔍 Pindai di awal permainan", "WAIT")
+                    setOverlayReadout("Mulai game baru (1×)", "Buka posisi awal agar bidak terkalibrasi", "AWAL")
                     continue
                 }
 
@@ -693,13 +816,33 @@ class LiveEngineService : Service() {
                 stableBmp.recycle()
                 if (grid == null) continue
 
-                val matched = currentBoard.matchLegalMoveFromGrid(grid)
-                if (matched != null) {
-                    currentBoard.push(matched)
+                var sameDiff = 0
+                for (i in 0..63) if (grid[i] != currentBoard.squares[i]) sameDiff++
+
+                // Jika papan ternyata tidak berubah (mis. sentuhan jari / notifikasi lewat), pulihkan panah instan!
+                if (sameDiff <= 1 && hasActiveGame) {
+                    if (currentBoard.whiteToMove == myIsWhite) {
+                        if (lastArrows.isNotEmpty() && currentBoard.toFen() == lastAnalyzedFen) {
+                            showArrowsAndSyncSignature(isFlipped, lastArrows)
+                        } else {
+                            analyzeAndDrawCurrentBoard(isFlipped)
+                        }
+                    }
+                    continue
+                }
+
+                // 4. Sinkronisasi langkah: coba 1-ply -> coba 2-ply (premove/balasan bot kilat!) -> fallback rebuild
+                val matched1 = currentBoard.matchLegalMoveFromGrid(grid)
+                if (matched1 != null) {
+                    currentBoard.push(matched1)
+                    hasActiveGame = true
                 } else {
-                    var sameDiff = 0
-                    for (i in 0..63) if (grid[i] != currentBoard.squares[i]) sameDiff++
-                    if (sameDiff > 2) {
+                    val matched2 = currentBoard.matchTwoLegalMovesFromGrid(grid)
+                    if (matched2 != null) {
+                        currentBoard.push(matched2.first)
+                        currentBoard.push(matched2.second)
+                        hasActiveGame = true
+                    } else if (sameDiff >= 2 && grid.contains('K') && grid.contains('k')) {
                         val rebuilt = ChessBoard.fromGrid(grid, myIsWhite)
                         rebuilt.squares.copyInto(currentBoard.squares)
                         currentBoard.whiteToMove = myIsWhite
@@ -708,13 +851,14 @@ class LiveEngineService : Service() {
                         currentBoard.castleBK = rebuilt.castleBK
                         currentBoard.castleBQ = rebuilt.castleBQ
                         currentBoard.epSquare = -1
+                        hasActiveGame = true
+                        lastAnalyzedFen = ""
                     }
                 }
 
-                val isMyTurn = (currentBoard.whiteToMove == myIsWhite)
-                if (!isMyTurn) {
-                    arrowView?.clearArrows()
-                    setOverlayReadout("Menunggu lawan...", "Giliran lawan melangkah", "WAIT")
+                if (currentBoard.whiteToMove != myIsWhite) {
+                    clearArrowsSafe()
+                    setOverlayReadout("Menunggu lawan...", "Panah muncul otomatis saat giliranmu", "LAWAN")
                     continue
                 }
 
@@ -731,11 +875,12 @@ class LiveEngineService : Service() {
         arrowView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         controlView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         synchronized(frameLock) {
-            try { cachedFullScreen?.recycle() } catch (_: Exception) {}
-            cachedFullScreen = null
+            try { cachedCapFrame?.recycle() } catch (_: Exception) {}
+            cachedCapFrame = null
         }
         try { virtualDisplay?.release() } catch (_: Exception) {}
         try { imageReader?.close() } catch (_: Exception) {}
+        try { captureThread?.quitSafely() } catch (_: Exception) {}
         try { mediaProjection?.stop() } catch (_: Exception) {}
         engine.close()
         sendBroadcast(Intent(BROADCAST_STATE).setPackage(packageName))

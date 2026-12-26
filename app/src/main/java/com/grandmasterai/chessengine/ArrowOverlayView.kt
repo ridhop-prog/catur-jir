@@ -13,10 +13,10 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * View transparan TEMBUS SENTUH bergaya ramping seperti versi Desktop Laptop:
- * - 3 panah tipis & presisi: 🔴 Beresiko, 🟡 Biasa, 🔵 Terbaik (atau 💎 Cyan Brilian !!)
- * - Badge persentase ringkas agar tidak menutupi bidak di layar HP
- * - Indikator bingkai tipis sekilas saat pemindai papan otomatis mengunci papan 8x8
+ * View transparan TEMBUS SENTUH dengan 3 panah super ramping & non-intrusive untuk layar HP:
+ * - Garis tipis semi-transparan agar bidak & petak tetap terlihat jelas 100%
+ * - 🔴 Beresiko, 🟡 Biasa, 🔵 Terbaik (atau 💎 Cyan Brilian !!) + micro badge persentase
+ * - Badge diletakkan sedikit berjarak di sepanjang batang panah agar tidak saling menumpuk
  */
 class ArrowOverlayView(context: Context) : View(context) {
 
@@ -37,16 +37,16 @@ class ArrowOverlayView(context: Context) : View(context) {
     }
     private val badgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.2f
+        strokeWidth = 1.4f
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
     private val lockBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8822C55E")
+        color = Color.parseColor("#6622C55E")
         style = Paint.Style.STROKE
-        strokeWidth = 4f
+        strokeWidth = 2.5f
     }
 
     fun updateState(rect: RectF, flipped: Boolean, newArrows: List<EngineArrow>) {
@@ -58,9 +58,9 @@ class ArrowOverlayView(context: Context) : View(context) {
 
     fun flashBoardLocked(rect: RectF) {
         boardRect = RectF(rect)
-        showLockFrameUntil = System.currentTimeMillis() + 900L
+        showLockFrameUntil = System.currentTimeMillis() + 420L
         postInvalidate()
-        postDelayed({ postInvalidate() }, 950L)
+        postDelayed({ postInvalidate() }, 460L)
     }
 
     fun clearArrows() {
@@ -84,7 +84,7 @@ class ArrowOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (boardRect.width() < 50f) return
 
-        // Garis hijau halus selama 0.9 dtk saat pemindai papan otomatis mengunci papan baru
+        // Garis hijau sangat tipis selama 0.42 dtk saat papan terkunci
         if (System.currentTimeMillis() < showLockFrameUntil) {
             canvas.drawRect(boardRect, lockBorderPaint)
         }
@@ -102,32 +102,32 @@ class ArrowOverlayView(context: Context) : View(context) {
             val ux = dx / len
             val uy = dy / len
 
-            // Padding lebih lega agar tidak menutupi bidak asal & tujuan (mirip versi laptop)
-            val startPad = sqSize * 0.22f
-            val endPad = sqSize * 0.26f
+            // Padding lebar agar pangkal & ujung panah tidak menutupi bidak
+            val startPad = sqSize * 0.28f
+            val endPad = sqSize * 0.30f
             val x1 = sx + ux * startPad
             val y1 = sy + uy * startPad
             val x2 = ex - ux * endPad
             val y2 = ey - uy * endPad
 
-            // Panah ramping & elegan (sama seperti preset laptop terbaru)
-            val (strokeColor, textColor, widthRatio, alphaVal) = when {
+            // Panah super tipis, bersih, & semi-transparan agar tidak menghalangi layar HP
+            val (strokeColor, textColor, widthRatio, alphaVal, badgeFrac) = when {
                 arrow.type == ArrowType.BEST && arrow.isBrilliant ->
-                    Quad(Color.parseColor("#06B6D4"), Color.parseColor("#CFFAFE"), 0.080f, 240)
+                    StyleSpec(Color.parseColor("#06B6D4"), Color.parseColor("#CFFAFE"), 0.046f, 215, 0.56f)
                 arrow.type == ArrowType.BEST ->
-                    Quad(Color.parseColor("#3B82F6"), Color.parseColor("#BFDBFE"), 0.072f, 230)
+                    StyleSpec(Color.parseColor("#3B82F6"), Color.parseColor("#DBEAFE"), 0.042f, 200, 0.56f)
                 arrow.type == ArrowType.NORMAL ->
-                    Quad(Color.parseColor("#FACC15"), Color.parseColor("#FEF08A"), 0.056f, 198)
+                    StyleSpec(Color.parseColor("#FACC15"), Color.parseColor("#FEF9C3"), 0.032f, 165, 0.46f)
                 else ->
-                    Quad(Color.parseColor("#EF4444"), Color.parseColor("#FECACA"), 0.056f, 184)
+                    StyleSpec(Color.parseColor("#EF4444"), Color.parseColor("#FEE2E2"), 0.030f, 145, 0.64f)
             }
 
-            val sw = sqSize * widthRatio
-            val headLen = sw * 2.35f
-            val headHalfW = sw * 1.45f
+            val sw = (sqSize * widthRatio).coerceAtLeast(3.2f)
+            val headLen = sw * 2.15f
+            val headHalfW = sw * 1.25f
 
-            val lx2 = x2 - ux * (headLen * 0.70f)
-            val ly2 = y2 - uy * (headLen * 0.70f)
+            val lx2 = x2 - ux * (headLen * 0.68f)
+            val ly2 = y2 - uy * (headLen * 0.68f)
 
             linePaint.color = strokeColor
             linePaint.alpha = alphaVal
@@ -148,21 +148,22 @@ class ArrowOverlayView(context: Context) : View(context) {
                 close()
             }
             headPaint.color = strokeColor
-            headPaint.alpha = (alphaVal + 12).coerceAtMost(255)
+            headPaint.alpha = (alphaVal + 18).coerceAtMost(245)
             canvas.drawPath(path, headPaint)
 
-            // Badge persentase ringkas (tidak mengganggu papan)
-            val bx = x1 + (x2 - x1) * 0.58f
-            val by = y1 + (y2 - y1) * 0.58f
+            // Micro-badge persentase super ringkas (tidak mengganggu pandangan layar!)
+            val bx = x1 + (x2 - x1) * badgeFrac
+            val by = y1 + (y2 - y1) * badgeFrac
             val label = if (arrow.isBrilliant) "!! ${arrow.pct}%" else "${arrow.pct}%"
-            textPaint.textSize = (sqSize * 0.165f).coerceIn(15f, 23f)
+            textPaint.textSize = (sqSize * 0.115f).coerceIn(11f, 16f)
             val textW = textPaint.measureText(label)
-            val bw = textW + sqSize * 0.18f
-            val bh = textPaint.textSize * 1.48f
+            val bw = textW + sqSize * 0.11f
+            val bh = textPaint.textSize * 1.34f
             val pill = RectF(bx - bw / 2f, by - bh / 2f, bx + bw / 2f, by + bh / 2f)
 
-            badgeBgPaint.color = if (arrow.isBrilliant) Color.parseColor("#E6083344") else Color.parseColor("#D40F172A")
+            badgeBgPaint.color = if (arrow.isBrilliant) Color.parseColor("#C8083344") else Color.parseColor("#B80F172A")
             badgeStrokePaint.color = strokeColor
+            badgeStrokePaint.alpha = alphaVal
             canvas.drawRoundRect(pill, bh / 2f, bh / 2f, badgeBgPaint)
             canvas.drawRoundRect(pill, bh / 2f, bh / 2f, badgeStrokePaint)
 
@@ -173,5 +174,11 @@ class ArrowOverlayView(context: Context) : View(context) {
         }
     }
 
-    private data class Quad(val stroke: Int, val text: Int, val widthRatio: Float, val alpha: Int)
+    private data class StyleSpec(
+        val stroke: Int,
+        val text: Int,
+        val widthRatio: Float,
+        val alpha: Int,
+        val badgeFrac: Float
+    )
 }
