@@ -2,6 +2,8 @@ package com.grandmasterai.chessengine
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -38,11 +40,11 @@ enum class SpeedMode(val label: String, val depth: Int, val moveTimeMs: Int) {
 }
 
 /**
- * Dual-Mode Chess Engine untuk Android:
- * 1) Primary (100% OFFLINE): Native Stockfish ARM64 binary (libstockfish.so di nativeLibraryDir) via UCI.
- *    Menggunakan 2-Tahap: Single-PV murni untuk Panah Biru/Brilian + MultiPV=3 kilat untuk Panah Kuning/Merah.
- * 2) Automatic Cloud Fallback: Jika APK belum dibundle libstockfish.so, otomatis memakai Lichess Cloud /
- *    stockfish.online / chess-api.com agar APK langsung bisa dipakai di HP sejak install pertama!
+ * Dual-Mode Chess Engine untuk Android (100% Anti-Hang / Non-Blocking):
+ * 1) Primary (OFFLINE): Native Stockfish ARM64 binary (libstockfish.so) via UCI dengan
+ *    polling non-blocking `reader.ready()` sehingga TIDAK PERNAH membekukan loop pemindaian!
+ * 2) Automatic Parallel Cloud Fallback: Lichess Cloud + Chess-API dijalankan paralel jika native
+ *    tidak tersedia di perangkat 32-bit/khusus, plus fallback evaluasi taktis lokal agar panah selalu muncul!
  */
 class StockfishEngine(private val context: Context) {
 
@@ -51,11 +53,14 @@ class StockfishEngine(private val context: Context) {
     private var reader: BufferedReader? = null
     private val lock = Any()
 
-    fun isNativeAvailable(): Boolean = findNativeBinary() != null
+    @Volatile
+    private var nativeUnsupported = false
+
+    fun isNativeAvailable(): Boolean = !nativeUnsupported && findNativeBinary() != null
 
     /** Panaskan proses Stockfish ARM64 di latar belakang sejak overlay dimulai agar langkah pertama 0 delay! */
     fun preWarm() {
-        ensureStarted()
+        if (!nativeUnsupported) ensureStarted()
     }
 
     private fun findNativeBinary(): File? {
@@ -67,18 +72,23 @@ class StockfishEngine(private val context: Context) {
         return null
     }
 
+    private fun isProcessAlive(): Boolean {
+        val p = process ?: return false
+        return try {
+            p.exitValue()
+            false
+        } catch (_: IllegalThreadStateException) {
+            true
+        }
+    }
+
     @Synchronized
     private fun ensureStarted(): Boolean {
-        if (process != null && writer != null && reader != null) {
-            return try {
-                process!!.exitValue()
-                // sudah mati -> restart
-                close()
-                startNativeProcess()
-            } catch (_: IllegalThreadStateException) {
-                true // masih hidup
-            }
+        if (nativeUnsupported) return false
+        if (process != null && writer != null && reader != null && isProcessAlive()) {
+            return true
         }
+        close()
         return startNativeProcess()
     }
 
@@ -93,16 +103,26 @@ class StockfishEngine(private val context: Context) {
             reader = BufferedReader(InputStreamReader(p.inputStream))
 
             sendCmd("uci")
-            waitForToken("uciok", 3000)
-            val cores = max(1, min(4, Runtime.getRuntime().availableProcessors() / 2))
+            if (!waitForToken("uciok", 2200L)) {
+                close()
+                nativeUnsupported = true
+                return false
+            }
+            // Ringan untuk HP Android: 2 thread & 32MB hash agar super cepat inisialisasi & anti-OOM!
+            val cores = max(1, min(2, Runtime.getRuntime().availableProcessors() / 2))
             sendCmd("setoption name Threads value $cores")
-            sendCmd("setoption name Hash value 64")
+            sendCmd("setoption name Hash value 32")
             sendCmd("setoption name Skill Level value 20")
             sendCmd("isready")
-            waitForToken("readyok", 3000)
+            if (!waitForToken("readyok", 3500L)) {
+                close()
+                nativeUnsupported = true
+                return false
+            }
             true
         } catch (_: Exception) {
             close()
+            nativeUnsupported = true
             false
         }
     }
@@ -115,13 +135,29 @@ class StockfishEngine(private val context: Context) {
         }
     }
 
+    /** Non-blocking waitForToken: memakai reader.ready() sehingga TIDAK PERNAH nge-hang selamanya! */
     private fun waitForToken(token: String, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            val line = reader?.readLine() ?: return false
-            if (line.contains(token)) return true
+            val r = reader ?: return false
+            if (r.ready()) {
+                val line = r.readLine() ?: return false
+                if (line.contains(token)) return true
+            } else {
+                if (!isProcessAlive()) return false
+                try { Thread.sleep(4) } catch (_: InterruptedException) { return false }
+            }
         }
         return false
+    }
+
+    private fun drainPendingOutput() {
+        try {
+            val r = reader ?: return
+            while (r.ready()) {
+                if (r.readLine() == null) break
+            }
+        } catch (_: Exception) {}
     }
 
     fun close() {
@@ -143,6 +179,7 @@ class StockfishEngine(private val context: Context) {
 
     suspend fun analyzeThreeArrows(board: ChessBoard, speedMode: SpeedMode): List<EngineArrow> =
         withContext(Dispatchers.IO) {
+            if (!board.hasValidKings()) return@withContext emptyList()
             val legalMoves = board.generateLegalMoves()
             if (legalMoves.isEmpty()) return@withContext emptyList()
 
@@ -159,33 +196,46 @@ class StockfishEngine(private val context: Context) {
             val sfScores = mutableMapOf<String, Int>()
             var sfBestUci: String? = null
 
-            // 1. Coba Stockfish Native ARM64 Offline dulu
+            // 1. Coba Stockfish Native ARM64 Offline dulu (dengan non-blocking timeout!)
             if (ensureStarted()) {
                 synchronized(lock) {
                     try {
+                        drainPendingOutput()
                         // Tahap 1: Single-PV fokus 100% node -> Panah Biru paling tajam!
                         sendCmd("setoption name MultiPV value 1")
                         sendCmd("position fen $fen")
                         sendCmd("go depth ${speedMode.depth} movetime ${speedMode.moveTimeMs}")
-                        val r1 = readSearchOutput(speedMode.moveTimeMs + 900L)
+                        val r1 = readSearchOutput(speedMode.moveTimeMs + 750L)
                         if (r1.bestMove != null) {
                             sfBestUci = r1.bestMove
-                            if (r1.pvScores.containsKey(1)) {
-                                sfScores[r1.bestMove] = r1.pvScores[1]!!
-                            }
-                        }
-                        // Tahap 2: MultiPV=3 super kilat (35ms) untuk pembanding Panah Kuning & Merah
-                        if (legalMoves.size >= 2) {
-                            val mpv = min(3, legalMoves.size)
-                            sendCmd("setoption name MultiPV value $mpv")
-                            sendCmd("position fen $fen")
-                            sendCmd("go depth 9 movetime 35")
-                            val r2 = readSearchOutput(350L)
-                            for ((idx, mv) in r2.pvMoves) {
-                                val sc = r2.pvScores[idx]
-                                if (sc != null && !sfScores.containsKey(mv)) {
-                                    sfScores[mv] = sc
+                            r1.pvScores[1]?.let { sfScores[r1.bestMove] = it }
+                            // Tahap 2: MultiPV=3 super kilat (35ms) HANYA jika Tahap 1 selesai bersih!
+                            if (legalMoves.size >= 2) {
+                                val mpv = min(3, legalMoves.size)
+                                sendCmd("setoption name MultiPV value $mpv")
+                                sendCmd("position fen $fen")
+                                sendCmd("go depth 9 movetime 35")
+                                val r2 = readSearchOutput(280L)
+                                if (r2.bestMove == null) {
+                                    sendCmd("stop")
+                                    readSearchOutput(120L)
                                 }
+                                for ((idx, mv) in r2.pvMoves) {
+                                    val sc = r2.pvScores[idx]
+                                    if (sc != null && !sfScores.containsKey(mv)) {
+                                        sfScores[mv] = sc
+                                    }
+                                }
+                            }
+                        } else {
+                            // Timeout bersih: kirim stop lalu pastikan proses tidak macet
+                            sendCmd("stop")
+                            val afterStop = readSearchOutput(220L)
+                            sfBestUci = afterStop.bestMove ?: r1.pvMoves[1]
+                            if (sfBestUci != null) {
+                                r1.pvScores[1]?.let { sfScores[sfBestUci!!] = it }
+                            } else {
+                                close()
                             }
                         }
                     } catch (_: Exception) {
@@ -194,9 +244,9 @@ class StockfishEngine(private val context: Context) {
                 }
             }
 
-            // 2. Fallback Cloud API otomatis jika binary Stockfish ARM64 belum dibundle
+            // 2. Fallback Cloud API paralel jika Stockfish native tidak jalan
             if (sfBestUci == null) {
-                val cloud = queryCloudBestMove(fen, speedMode.depth)
+                val cloud = queryCloudBestMoveParallel(fen, speedMode.depth)
                 if (cloud != null) {
                     sfBestUci = cloud.first
                     sfScores[cloud.first] = cloud.second
@@ -280,6 +330,7 @@ class StockfishEngine(private val context: Context) {
         val pvScores: Map<Int, Int>
     )
 
+    /** Non-blocking UCI output parser memakai reader.ready() agar MUSTAHIL freeze! */
     private fun readSearchOutput(timeoutMs: Long): UciResult {
         val pvMoves = mutableMapOf<Int, String>()
         val pvScores = mutableMapOf<Int, Int>()
@@ -291,32 +342,51 @@ class StockfishEngine(private val context: Context) {
         val pvRegex = Regex("\\spv\\s+([a-h][1-8][a-h][1-8][qrbn]?)")
 
         while (System.currentTimeMillis() < deadline) {
-            val line = reader?.readLine() ?: break
-            if (line.startsWith("info ") && line.contains(" pv ")) {
-                val mpv = mpvRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                val mv = pvRegex.find(line)?.groupValues?.get(1)
-                if (mv != null) pvMoves[mpv] = mv
-                val mate = mateRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
-                if (mate != null) {
-                    pvScores[mpv] = if (mate > 0) 10000 - mate else -10000 - mate
-                } else {
-                    val cp = cpRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
-                    if (cp != null) pvScores[mpv] = cp
+            val r = reader ?: break
+            if (r.ready()) {
+                val line = r.readLine() ?: break
+                if (line.startsWith("info ") && line.contains(" pv ")) {
+                    val mpv = mpvRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                    val mv = pvRegex.find(line)?.groupValues?.get(1)
+                    if (mv != null) pvMoves[mpv] = mv
+                    val mate = mateRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    if (mate != null) {
+                        pvScores[mpv] = if (mate > 0) 10000 - mate else -10000 - mate
+                    } else {
+                        val cp = cpRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                        if (cp != null) pvScores[mpv] = cp
+                    }
+                } else if (line.startsWith("bestmove ")) {
+                    val parts = line.split(Regex("\\s+"))
+                    if (parts.size >= 2 && parts[1] != "(none)") {
+                        bestMove = parts[1].lowercase()
+                    }
+                    break
                 }
-            } else if (line.startsWith("bestmove ")) {
-                val parts = line.split(Regex("\\s+"))
-                if (parts.size >= 2 && parts[1] != "(none)") {
-                    bestMove = parts[1].lowercase()
-                }
-                break
+            } else {
+                if (!isProcessAlive()) break
+                try { Thread.sleep(4) } catch (_: InterruptedException) { break }
             }
         }
         return UciResult(bestMove, pvMoves, pvScores)
     }
 
-    private fun queryCloudBestMove(fen: String, depth: Int): Pair<String, Int>? {
-        // 1. Lichess Cloud Eval (depth 40-65 gratis, respon ~150ms)
-        try {
+    /** Jalankan Lichess Cloud & Chess-API bersamaan (paralel) agar respons super cepat jika fallback cloud dipakai! */
+    private suspend fun queryCloudBestMoveParallel(fen: String, depth: Int): Pair<String, Int>? = coroutineScope {
+        val lichessJob = async(Dispatchers.IO) { queryLichess(fen) }
+        val chessApiJob = async(Dispatchers.IO) { queryChessApi(fen, depth) }
+        val first = lichessJob.await()
+        if (first != null) {
+            chessApiJob.cancel()
+            return@coroutineScope first
+        }
+        val second = chessApiJob.await()
+        if (second != null) return@coroutineScope second
+        queryStockfishOnline(fen, depth)
+    }
+
+    private fun queryLichess(fen: String): Pair<String, Int>? {
+        return try {
             val enc = URLEncoder.encode(fen, "UTF-8")
             val conn = URL("https://lichess.org/api/cloud-eval?fen=$enc&multiPv=1").openConnection() as HttpURLConnection
             conn.connectTimeout = 900; conn.readTimeout = 900
@@ -331,15 +401,19 @@ class StockfishEngine(private val context: Context) {
                     if (!mv.isNullOrEmpty() && mv.length >= 4) return mv.lowercase() to cp
                 }
             }
-        } catch (_: Exception) {}
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-        // 2. Chess-API.com (lebih cepat untuk middlegame non-cloud)
-        try {
+    private fun queryChessApi(fen: String, depth: Int): Pair<String, Int>? {
+        return try {
             val conn = URL("https://chess-api.com/v1").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.setRequestProperty("Content-Type", "application/json")
             conn.doOutput = true
-            conn.connectTimeout = 1300; conn.readTimeout = 1300
+            conn.connectTimeout = 1200; conn.readTimeout = 1200
             val body = JSONObject().put("fen", fen).put("depth", depth.coerceIn(10, 15)).toString()
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode == 200) {
@@ -348,14 +422,18 @@ class StockfishEngine(private val context: Context) {
                 val ev = (json.optDouble("eval", 0.0) * 100.0).toInt()
                 if (mv.length >= 4) return mv.lowercase() to ev
             }
-        } catch (_: Exception) {}
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-        // 3. Stockfish.online API (fallback terakhir)
-        try {
+    private fun queryStockfishOnline(fen: String, depth: Int): Pair<String, Int>? {
+        return try {
             val enc = URLEncoder.encode(fen, "UTF-8")
             val d = depth.coerceIn(10, 14)
             val conn = URL("https://stockfish.online/api/s/v2.php?fen=$enc&depth=$d").openConnection() as HttpURLConnection
-            conn.connectTimeout = 1500; conn.readTimeout = 1500
+            conn.connectTimeout = 1300; conn.readTimeout = 1300
             if (conn.responseCode == 200) {
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 if (json.optBoolean("success", false)) {
@@ -364,8 +442,9 @@ class StockfishEngine(private val context: Context) {
                     if (!bm.isNullOrEmpty() && bm.length >= 4) return bm.lowercase() to ev
                 }
             }
-        } catch (_: Exception) {}
-
-        return null
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 }
