@@ -206,9 +206,10 @@ class StockfishEngine(private val context: Context) {
                         sendCmd("position fen $fen")
                         sendCmd("go depth ${speedMode.depth} movetime ${speedMode.moveTimeMs}")
                         val r1 = readSearchOutput(speedMode.moveTimeMs + 750L)
-                        if (r1.bestMove != null) {
-                            sfBestUci = r1.bestMove
-                            r1.pvScores[1]?.let { sfScores[r1.bestMove] = it }
+                        val bm1 = r1.bestMove
+                        if (bm1 != null) {
+                            sfBestUci = bm1
+                            r1.pvScores[1]?.let { sfScores[bm1] = it }
                             // Tahap 2: MultiPV=3 super kilat (35ms) HANYA jika Tahap 1 selesai bersih!
                             if (legalMoves.size >= 2) {
                                 val mpv = min(3, legalMoves.size)
@@ -231,9 +232,10 @@ class StockfishEngine(private val context: Context) {
                             // Timeout bersih: kirim stop lalu pastikan proses tidak macet
                             sendCmd("stop")
                             val afterStop = readSearchOutput(220L)
-                            sfBestUci = afterStop.bestMove ?: r1.pvMoves[1]
-                            if (sfBestUci != null) {
-                                r1.pvScores[1]?.let { sfScores[sfBestUci!!] = it }
+                            val fallbackBm = afterStop.bestMove ?: r1.pvMoves[1]
+                            if (fallbackBm != null) {
+                                sfBestUci = fallbackBm
+                                r1.pvScores[1]?.let { sfScores[fallbackBm] = it }
                             } else {
                                 close()
                             }

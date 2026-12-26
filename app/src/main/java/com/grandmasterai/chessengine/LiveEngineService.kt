@@ -302,21 +302,23 @@ class LiveEngineService : Service() {
             val rawW = capW + rowPadding / pixelStride
 
             synchronized(frameLock) {
-                var back = backCapFrame
-                if (back == null || back.isRecycled || back.width != capW || back.height != capH) {
-                    try { back?.recycle() } catch (_: Exception) {}
-                    back = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
-                    backCapFrame = back
+                val existingBack = backCapFrame
+                val back: Bitmap = if (existingBack == null || existingBack.isRecycled || existingBack.width != capW || existingBack.height != capH) {
+                    try { existingBack?.recycle() } catch (_: Exception) {}
+                    Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888).also { backCapFrame = it }
+                } else {
+                    existingBack
                 }
 
                 if (rawW == capW) {
                     back.copyPixelsFromBuffer(buffer)
                 } else {
-                    var raw = reuseRawBmp
-                    if (raw == null || raw.isRecycled || raw.width != rawW || raw.height != capH) {
-                        try { raw?.recycle() } catch (_: Exception) {}
-                        raw = Bitmap.createBitmap(rawW, capH, Bitmap.Config.ARGB_8888)
-                        reuseRawBmp = raw
+                    val existingRaw = reuseRawBmp
+                    val raw: Bitmap = if (existingRaw == null || existingRaw.isRecycled || existingRaw.width != rawW || existingRaw.height != capH) {
+                        try { existingRaw?.recycle() } catch (_: Exception) {}
+                        Bitmap.createBitmap(rawW, capH, Bitmap.Config.ARGB_8888).also { reuseRawBmp = it }
+                    } else {
+                        existingRaw
                     }
                     raw.copyPixelsFromBuffer(buffer)
                     val srcRect = Rect(0, 0, capW, capH)
@@ -607,18 +609,18 @@ class LiveEngineService : Service() {
     private suspend fun captureStableCleanBoard(): Bitmap? {
         if (arrowsShowing) clearArrowsAndWaitClean()
         delay(80)
-        var prevCap = grabLatestCapBitmap(forceFresh = true) ?: return null
-        var prevBoard = cropBoardFromCap(prevCap, boardRect)
+        val prevCap = grabLatestCapBitmap(forceFresh = true) ?: return null
+        val firstCrop = cropBoardFromCap(prevCap, boardRect)
         prevCap.recycle()
-        if (prevBoard == null) return null
+        var prevBoard: Bitmap = firstCrop ?: return null
         var prevSig = recognizer.computeBoardSignature(prevBoard)
 
         for (attempt in 0 until 2) {
             delay(75)
             val nextCap = grabLatestCapBitmap(forceFresh = true) ?: break
-            val nextBoard = cropBoardFromCap(nextCap, boardRect)
+            val nextCrop = cropBoardFromCap(nextCap, boardRect)
             nextCap.recycle()
-            if (nextBoard == null) break
+            val nextBoard: Bitmap = nextCrop ?: break
             val nextSig = recognizer.computeBoardSignature(nextBoard)
             if (nextSig == prevSig) {
                 nextBoard.recycle()
@@ -999,8 +1001,7 @@ class LiveEngineService : Service() {
                             // Cek 1-ply sisi berlawanan jika tepat 0 error (pemulihan otomatis jika giliran terlewat!)
                             val altBoard = currentBoard.copy().apply { whiteToMove = !whiteToMove }
                             val mAlt = altBoard.matchLegalMoveFromColorGrid(colorGrid)
-                            val altExact = mAlt != null && altBoard.copy().apply { push(mAlt) }.colorGridDiff(colorGrid) == 0
-                            if (altExact && mAlt != null) {
+                            if (mAlt != null && altBoard.copy().apply { push(mAlt) }.colorGridDiff(colorGrid) == 0) {
                                 currentBoard.whiteToMove = !currentBoard.whiteToMove
                                 currentBoard.push(mAlt)
                                 stableBmp.recycle()
