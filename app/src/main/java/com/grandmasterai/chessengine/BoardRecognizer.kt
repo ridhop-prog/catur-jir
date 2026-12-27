@@ -142,7 +142,7 @@ class BoardRecognizer(private val context: Context) {
             }
         }
 
-        return if (bestScore >= 0.48f) bestRect else null
+        return if (bestScore >= 0.42f) bestRect else null
     }
 
     /** Pre-filter 16 piksel super cepat pada baris 3 & 4 untuk membuang posisi non-papan dalam mikrodetik. */
@@ -304,12 +304,12 @@ class BoardRecognizer(private val context: Context) {
         val contrast = (abs(mLR - mDR) + abs(mLG - mDG) + abs(mLB - mDB)) / 3f
         val jumpThresh = max(10f, contrast * 0.45f)
 
-        // 1. Cek 7 garis batas baris internal (k = 1..7): 2px di atas vs 2px di bawah harus melompat Terang <-> Gelap!
+        // 1. Cek 7 garis batas baris internal (k = 1..7): 3px di atas vs 3px di bawah (tahan anti-aliasing 0.5x!)
         var hHits = 0
         for (k in 1..7) {
             val yLine = (top + k * sq).toInt()
-            val yAbove = (yLine - 2).coerceIn(0, sh - 1) * sw
-            val yBelow = (yLine + 2).coerceIn(0, sh - 1) * sw
+            val yAbove = (yLine - 3).coerceIn(0, sh - 1) * sw
+            val yBelow = (yLine + 3).coerceIn(0, sh - 1) * sw
             for (c in 0..7) {
                 val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
                 val ca = pixels[yAbove + px]
@@ -324,8 +324,8 @@ class BoardRecognizer(private val context: Context) {
         var vHits = 0
         for (k in 1..7) {
             val xLine = (left + k * sq).toInt()
-            val xL = (xLine - 2).coerceIn(0, sw - 1)
-            val xR = (xLine + 2).coerceIn(0, sw - 1)
+            val xL = (xLine - 3).coerceIn(0, sw - 1)
+            val xR = (xLine + 3).coerceIn(0, sw - 1)
             for (r in 0..7) {
                 val py = (top + (r + 0.14f) * sq).toInt().coerceIn(0, sh - 1) * sw
                 val cl = pixels[py + xL]
@@ -336,12 +336,12 @@ class BoardRecognizer(private val context: Context) {
         }
         val vGridScore = vHits / 56f
 
-        // 3. Cek tepi atas (top-2 di luar vs top+3 di dalam baris 0) & tepi bawah (bot-3 di dalam baris 7 vs bot+2 di luar)
+        // 3. Cek tepi atas (top-3 di luar vs top+4 di dalam baris 0) & tepi bawah (bot-4 di dalam baris 7 vs bot+3 di luar)
         var outerHits = 0
         var outerTotal = 0
-        if (top >= 3) {
-            val yOut = (top - 2).coerceAtLeast(0) * sw
-            val yIn = (top + 3).coerceAtMost(sh - 1) * sw
+        if (top >= 4) {
+            val yOut = (top - 3).coerceAtLeast(0) * sw
+            val yIn = (top + 4).coerceAtMost(sh - 1) * sw
             for (c in 0..7) {
                 val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
                 val cOut = pixels[yOut + px]
@@ -349,15 +349,15 @@ class BoardRecognizer(private val context: Context) {
                 val dEdge = (abs(pxR(cOut) - pxR(cIn)) + abs(pxG(cOut) - pxG(cIn)) + abs(pxB(cOut) - pxB(cIn))) / 3f
                 val dInL = (abs(pxR(cIn) - mLR) + abs(pxG(cIn) - mLG) + abs(pxB(cIn) - mLB)) / 3f
                 val dInD = (abs(pxR(cIn) - mDR) + abs(pxG(cIn) - mDG) + abs(pxB(cIn) - mDB)) / 3f
-                val inMatchesRow0 = if (c and 1 == 0) (dInL < dInD && dInL < 38f) else (dInD < dInL && dInD < 38f)
-                if (dEdge >= 12f && inMatchesRow0) outerHits++
+                val inMatchesRow0 = if (c and 1 == 0) (dInL < dInD && dInL < 42f) else (dInD < dInL && dInD < 42f)
+                if (dEdge >= 11f && inMatchesRow0) outerHits++
                 outerTotal++
             }
         }
         val bot = top + size
-        if (bot + 3 < sh) {
-            val yIn = (bot - 3).coerceAtLeast(0) * sw
-            val yOut = (bot + 2).coerceAtMost(sh - 1) * sw
+        if (bot + 4 < sh) {
+            val yIn = (bot - 4).coerceAtLeast(0) * sw
+            val yOut = (bot + 3).coerceAtMost(sh - 1) * sw
             for (c in 0..7) {
                 val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
                 val cIn = pixels[yIn + px]
@@ -365,14 +365,14 @@ class BoardRecognizer(private val context: Context) {
                 val dEdge = (abs(pxR(cOut) - pxR(cIn)) + abs(pxG(cOut) - pxG(cIn)) + abs(pxB(cOut) - pxB(cIn))) / 3f
                 val dInL = (abs(pxR(cIn) - mLR) + abs(pxG(cIn) - mLG) + abs(pxB(cIn) - mLB)) / 3f
                 val dInD = (abs(pxR(cIn) - mDR) + abs(pxG(cIn) - mDG) + abs(pxB(cIn) - mDB)) / 3f
-                val inMatchesRow7 = if ((7 + c) and 1 == 0) (dInL < dInD && dInL < 38f) else (dInD < dInL && dInD < 38f)
-                if (dEdge >= 12f && inMatchesRow7) outerHits++
+                val inMatchesRow7 = if ((7 + c) and 1 == 0) (dInL < dInD && dInL < 42f) else (dInD < dInL && dInD < 42f)
+                if (dEdge >= 11f && inMatchesRow7) outerHits++
                 outerTotal++
             }
         }
         val outerScore = if (outerTotal > 0) outerHits.toFloat() / outerTotal else 0.5f
 
-        return (base * 0.36f + hGridScore * 0.34f + vGridScore * 0.14f + outerScore * 0.16f).coerceAtMost(1f)
+        return (base * 0.45f + hGridScore * 0.31f + vGridScore * 0.12f + outerScore * 0.12f).coerceAtMost(1f)
     }
 
     /**
@@ -390,7 +390,10 @@ class BoardRecognizer(private val context: Context) {
     data class BoardScanResult(
         val colorGridTopDown: IntArray,
         val startInfo: StartBoardInfo?,
-        val totalOccupied: Int
+        val totalOccupied: Int,
+        val topOcc: Int,
+        val botOcc: Int,
+        val midOcc: Int
     ) {
         /** Konversi ke indeks ChessBoard (sq = rank*8 + file) sesuai orientasi Putih/Hitam. */
         fun toChessColorGrid(isFlipped: Boolean): IntArray {
@@ -441,19 +444,18 @@ class BoardRecognizer(private val context: Context) {
             }
         }
 
-        // Deteksi apakah ini posisi awal game (Move 0 atau baru 1 langkah) sekaligus kalibrasi otomatis ambang warna!
+        // Deteksi posisi awal game (Move 0, Move 1, maupun Move 2!) + kalibrasi otomatis ambang warna Putih vs Hitam!
         var startInfo: StartBoardInfo? = null
-        if (topOcc >= 12 && botOcc >= 12 && midOcc <= 1) {
+        if (topOcc >= 10 && botOcc >= 10 && midOcc <= 2) {
             val avgTop = topLumaSum / topOcc
             val avgBot = botLumaSum / botOcc
             val delta = abs(avgBot - avgTop)
-            if (delta >= 22f) {
-                // Kalibrasi ambang warna adaptif tepat di tengah luma bidak Putih & Hitam!
-                colorSplitLuma = ((avgTop + avgBot) * 0.5f).coerceIn(115f, 195f)
+            if (delta >= 16f) {
+                colorSplitLuma = ((avgTop + avgBot) * 0.5f).coerceIn(105f, 200f)
             }
             val isFlipped = when {
-                avgBot > avgTop + 8f -> false
-                avgTop > avgBot + 8f -> true
+                avgBot > avgTop + 6f -> false
+                avgTop > avgBot + 6f -> true
                 else -> defaultIsFlipped
             }
             startInfo = StartBoardInfo(isFlipped = isFlipped, midOcc = midOcc)
@@ -470,31 +472,7 @@ class BoardRecognizer(private val context: Context) {
             }
         }
 
-        // Verifikasi tambahan untuk startInfo: pastikan mayoritas baris atas & bawah memang berlawanan warna!
-        if (startInfo != null) {
-            var topWhite = 0; var topBlack = 0; var botWhite = 0; var botBlack = 0
-            for (row in 0..1) for (col in 0..7) {
-                when (gridTopDown[row * 8 + col]) {
-                    SQ_WHITE -> topWhite++
-                    SQ_BLACK -> topBlack++
-                }
-            }
-            for (row in 6..7) for (col in 0..7) {
-                when (gridTopDown[row * 8 + col]) {
-                    SQ_WHITE -> botWhite++
-                    SQ_BLACK -> botBlack++
-                }
-            }
-            val validWhiteBot = (botWhite >= 11 && topBlack >= 11 && botBlack <= 2 && topWhite <= 2)
-            val validBlackBot = (topWhite >= 11 && botBlack >= 11 && topBlack <= 2 && botWhite <= 2)
-            startInfo = when {
-                validWhiteBot -> StartBoardInfo(isFlipped = false, midOcc = midOcc)
-                validBlackBot -> StartBoardInfo(isFlipped = true, midOcc = midOcc)
-                else -> null
-            }
-        }
-
-        return BoardScanResult(gridTopDown, startInfo, totalOcc)
+        return BoardScanResult(gridTopDown, startInfo, totalOcc, topOcc, botOcc, midOcc)
     }
 
     private data class SquareStats(
@@ -549,7 +527,7 @@ class BoardRecognizer(private val context: Context) {
         var edgeHits = 0
         var minLuma = 255f
         var maxLuma = 0f
-        var maxBgDiff = 0f
+        var maxChanDiffBest = 0f
 
         val prevRowLuma = FloatArray(gridN)
 
@@ -567,12 +545,13 @@ class BoardRecognizer(private val context: Context) {
                 if (luma < minLuma) minLuma = luma
                 if (luma > maxLuma) maxLuma = luma
 
-                val diff = (abs(r - bgR) + abs(g - bgG) + abs(b - bgB)) / (3f * 255f)
-                if (diff > maxBgDiff) maxBgDiff = diff
-                if (diff > 0.062f) fgHits++
+                // Pakai selisih kanal terbesar (R/G/B) agar pion putih Neo di kotak krem (#EEEED2) 2.5x lebih tajam!
+                val maxChanDiff = max(abs(r - bgR), max(abs(g - bgG), abs(b - bgB)))
+                if (maxChanDiff > maxChanDiffBest) maxChanDiffBest = maxChanDiff
+                if (maxChanDiff >= 17f) fgHits++
 
-                if (prevL >= 0f && abs(luma - prevL) > 26f) edgeHits++
-                if (iy > 0 && abs(luma - prevRowLuma[ix]) > 26f) edgeHits++
+                if (prevL >= 0f && abs(luma - prevL) > 20f) edgeHits++
+                if (iy > 0 && abs(luma - prevRowLuma[ix]) > 20f) edgeHits++
                 prevL = luma
                 prevRowLuma[ix] = luma
             }
@@ -580,9 +559,9 @@ class BoardRecognizer(private val context: Context) {
 
         val fgRatio = fgHits.toFloat() / (gridN * gridN)
         val lumaRange = maxLuma - minLuma
-        // Mendukung baik tema Classic (outline hitam) maupun Neo Chess.com (bidak putih halus di kotak krem)
-        val occupied = (fgRatio >= 0.072f && (lumaRange >= 18f || maxBgDiff >= 0.070f)) ||
-            (edgeHits >= 5 && lumaRange >= 42f)
+        // Akurat untuk SEMUA tema (Neo putih halus di krem, Classic, Wood, Dark, & Night Light HP!)
+        val occupied = (fgRatio >= 0.048f && (lumaRange >= 14f || maxChanDiffBest >= 22f)) ||
+            (edgeHits >= 4 && lumaRange >= 34f)
 
         // Sampling khusus 4x4 tepat di jantung tubuh bidak (0.43..0.57 x 0.48..0.74)
         var torsoLuma = 128f

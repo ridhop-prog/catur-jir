@@ -30,11 +30,12 @@ jobs:
             "$SDKMAN" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
           fi
 
-      - name: Download Stockfish Android ARM64 & ARMv7 (Offline Engine)
+      - name: Download Stockfish Android ARM64 Only (Compact APK)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p sf_tmp app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          rm -rf app/src/main/jniLibs/armeabi-v7a
+          mkdir -p sf_tmp app/src/main/jniLibs/arm64-v8a
 
           python3 - <<'PY'
           import json, os, shutil, tarfile, urllib.request, zipfile
@@ -88,14 +89,10 @@ jobs:
               return False
 
           arm64_urls = []
-          armv7_urls = []
           try:
               releases = fetch_json("https://api.github.com/repos/official-stockfish/Stockfish/releases?per_page=5")
               for rel in releases:
-                  tag = rel.get("tag_name", "")
                   assets = rel.get("assets", [])
-                  android_assets = [a.get("name") for a in assets if "android" in a.get("name", "").lower()]
-                  print(f"Release {tag} android assets:", android_assets)
                   for a in assets:
                       name = a.get("name", "").lower()
                       url = a.get("browser_download_url", "")
@@ -105,8 +102,6 @@ jobs:
                           arm64_urls.append(url)
                       elif "arm64" in name or "armv8" in name:
                           arm64_urls.append(url)
-                      elif "armv7" in name:
-                          armv7_urls.append(url)
           except Exception as e:
               print("GitHub API lookup warning:", e)
 
@@ -114,12 +109,6 @@ jobs:
               "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-arm64-universal.tar.gz",
               "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv8.tar",
               "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar",
-              "https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-android-armv8.tar",
-          ]
-          armv7_urls += [
-              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv7-neon.tar.gz",
-              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv7.tar",
-              "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv7.tar",
           ]
 
           seen64 = set()
@@ -135,24 +124,9 @@ jobs:
                       break
               except Exception as e:
                   print(f"ARM64 attempt skipped ({u}): {e}")
-
-          seen32 = set()
-          for idx, u in enumerate(armv7_urls):
-              if u in seen32:
-                  continue
-              seen32.add(u)
-              try:
-                  ext = ".zip" if u.endswith(".zip") else (".tar.gz" if u.endswith(".gz") else ".tar")
-                  arc = f"sf_tmp/armv7_{idx}{ext}"
-                  download(u, arc)
-                  if extract_binary(arc, "app/src/main/jniLibs/armeabi-v7a/libstockfish.so", f"sf_tmp/ex32_{idx}"):
-                      break
-              except Exception as e:
-                  print(f"ARMv7 attempt skipped ({u}): {e}")
           PY
 
           ls -lh app/src/main/jniLibs/arm64-v8a/ || true
-          ls -lh app/src/main/jniLibs/armeabi-v7a/ || true
           rm -rf sf_tmp
 
       - name: Download Gradle 8.7 and Build Debug APK
@@ -163,7 +137,9 @@ jobs:
           /tmp/gradle-dist/gradle-8.7/bin/gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk GrandmasterAI-Live-Engine.apk
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk GrandmasterAI-Live-Engine.apk
+          ls -lh GrandmasterAI-Live-Engine.apk
 
       - name: Upload Ready-to-Install APK
         uses: actions/upload-artifact@v7

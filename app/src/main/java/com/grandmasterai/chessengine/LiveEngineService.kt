@@ -704,7 +704,7 @@ class LiveEngineService : Service() {
                     return@launch
                 }
 
-                // Jika posisi awal game (Move 0 atau setelah 1 langkah Putih)
+                // Jika posisi awal game (Move 0, Move 1, atau Move 2!)
                 val startInfo = scan.startInfo
                 if (startInfo != null) {
                     if (autoSideDetect) {
@@ -723,13 +723,21 @@ class LiveEngineService : Service() {
                         if (myIsWhite) {
                             analyzeAndDrawCurrentBoard(isFlipped = false)
                         } else {
-                            setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "SIAP")
+                            setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "HITAM")
                         }
                         return@launch
                     } else {
                         val colorGrid = scan.toChessColorGrid(isFlipped)
                         val m1 = currentBoard.matchLegalMoveFromColorGrid(colorGrid)
-                        if (m1 != null) currentBoard.push(m1)
+                        if (m1 != null) {
+                            currentBoard.push(m1)
+                        } else {
+                            val m2 = currentBoard.matchTwoLegalMovesFromColorGrid(colorGrid)
+                            if (m2 != null) {
+                                currentBoard.push(m2.first)
+                                currentBoard.push(m2.second)
+                            }
+                        }
                         bmp.recycle()
                         if (currentBoard.whiteToMove == myIsWhite) {
                             analyzeAndDrawCurrentBoard(isFlipped)
@@ -780,7 +788,11 @@ class LiveEngineService : Service() {
                 } else {
                     bmp.recycle()
                 }
-                setOverlayReadout("Mulai game baru", "Papan akan langsung terbaca otomatis", "SIAP")
+                setOverlayReadout(
+                    "Buka awal game / tekan 📐",
+                    "Terbaca A:${scan.topOcc} B:${scan.botOcc} T:${scan.midOcc} — rapikan area jika meleset",
+                    "AREA"
+                )
             } finally {
                 isRescanning = false
             }
@@ -939,7 +951,7 @@ class LiveEngineService : Service() {
                                 analyzeAndDrawCurrentBoard(isFlipped = false)
                             } else {
                                 clearArrowsImmediate()
-                                setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "SIAP")
+                                setOverlayReadout("⚫ Hitam siap", "Panah muncul otomatis setelah Putih jalan", "HITAM")
                             }
                             continue
                         } else {
@@ -951,15 +963,17 @@ class LiveEngineService : Service() {
                             continue
                         }
                     } else {
-                        // midOcc == 1: cek apakah ini game baru (atau abort di Move 1 lalu mulai game baru dengan pembukaan beda!)
+                        // midOcc == 1 atau 2: cek apakah ini game baru (Move 1 atau Move 2 awal)
                         val checkFlipped = if (autoSideDetect) startInfo.isFlipped else !myIsWhite
                         val checkColorGrid = scan.toChessColorGrid(checkFlipped)
                         val freshBoard = ChessBoard()
-                        val freshM1 = freshBoard.matchLegalMoveFromColorGrid(checkColorGrid)
-                        val isNewGameAfterMove1 = isDifferentGame ||
-                            (freshM1 != null && currentBoard.colorGridDiff(checkColorGrid) >= 2 &&
-                                currentBoard.matchLegalMoveFromColorGrid(checkColorGrid) == null)
-                        if (isNewGameAfterMove1) {
+                        val freshMatch = (freshBoard.matchLegalMoveFromColorGrid(checkColorGrid) != null) ||
+                            (freshBoard.matchTwoLegalMovesFromColorGrid(checkColorGrid) != null)
+                        val isNewGameEarly = isDifferentGame ||
+                            (freshMatch && currentBoard.colorGridDiff(checkColorGrid) >= 2 &&
+                                currentBoard.matchLegalMoveFromColorGrid(checkColorGrid) == null &&
+                                currentBoard.matchTwoLegalMovesFromColorGrid(checkColorGrid) == null)
+                        if (isNewGameEarly) {
                             if (autoSideDetect) {
                                 myIsWhite = detectedMyWhite
                                 updateSideBadge()
@@ -968,7 +982,7 @@ class LiveEngineService : Service() {
                             hasActiveGame = true
                             lastAnalyzedFen = ""
                             lastArrows = emptyList()
-                            // Sengaja lanjut ke langkah 5 di bawah agar langkah pertama langsung dicocokkan!
+                            // Sengaja lanjut ke langkah 5 di bawah agar Move 1 / Move 2 langsung dicocokkan!
                         }
                     }
                 }
@@ -1055,7 +1069,11 @@ class LiveEngineService : Service() {
                     } else {
                         stableBmp.recycle()
                     }
-                    setOverlayReadout("Menunggu awal game...", "Mulai game baru agar pelacak aktif", "SIAP")
+                    setOverlayReadout(
+                        "Menunggu awal game...",
+                        "Papan A:${scan.topOcc} B:${scan.botOcc} T:${scan.midOcc} — tekan 📐 jika bingkai meleset",
+                        "CEK"
+                    )
                 }
             }
         }

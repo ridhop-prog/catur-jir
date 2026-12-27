@@ -114,7 +114,7 @@ class StockfishEngine(private val context: Context) {
             sendCmd("setoption name Hash value 32")
             sendCmd("setoption name Skill Level value 20")
             sendCmd("isready")
-            if (!waitForToken("readyok", 3500L)) {
+            if (!waitForToken("readyok", 6000L)) {
                 close()
                 nativeUnsupported = true
                 return false
