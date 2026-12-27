@@ -256,11 +256,14 @@ class StockfishEngine(private val context: Context) {
                 }
             }
 
-            // 3. Lengkapi skor langkah lain dengan scan 1-ply lokal (untuk memilih Panah Kuning & Merah)
+            // 3. Lengkapi skor langkah lain: jika Stockfish/Cloud ada, pakai PST 1-ply; jika tidak ada sama sekali, pakai 2-ply minimax!
             val usWhite = board.whiteToMove
+            val useDeepLocal = (sfBestUci == null)
             val scored = legalMoves.map { mv ->
                 val uci = mv.toUci()
-                val cp = sfScores[uci] ?: run {
+                val cp = sfScores[uci] ?: if (useDeepLocal) {
+                    board.localTacticalScore(mv)
+                } else {
                     val sim = board.copy()
                     sim.push(mv)
                     val ev = sim.simpleEvaluate()

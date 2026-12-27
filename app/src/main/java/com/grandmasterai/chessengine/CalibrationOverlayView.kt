@@ -23,6 +23,8 @@ class CalibrationOverlayView(
 ) : View(context) {
 
     private val rect = RectF(initialRect)
+    private val locOnScreen = IntArray(2)
+    private var syncedOffset = false
     private var dragMode = 0 // 0=none, 1=move, 2=resize-BR, 3=resize-TL
     private var lastX = 0f
     private var lastY = 0f
@@ -56,6 +58,11 @@ class CalibrationOverlayView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (!syncedOffset) {
+            getLocationOnScreen(locOnScreen)
+            rect.offset(-locOnScreen[0].toFloat(), -locOnScreen[1].toFloat())
+            syncedOffset = true
+        }
         val w = width.toFloat()
         val h = height.toFloat()
 
@@ -102,7 +109,10 @@ class CalibrationOverlayView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (saveBtnRect.contains(x, y)) {
-                    onSaved(RectF(rect))
+                    getLocationOnScreen(locOnScreen)
+                    val screenRect = RectF(rect)
+                    screenRect.offset(locOnScreen[0].toFloat(), locOnScreen[1].toFloat())
+                    onSaved(screenRect)
                     return true
                 }
                 if (cancelBtnRect.contains(x, y)) {

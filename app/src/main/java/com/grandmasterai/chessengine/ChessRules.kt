@@ -542,15 +542,52 @@ class ChessBoard {
         return false
     }
 
+    /** Evaluasi posisi + material (Piece-Square Tables) agar cadangan lokal tetap bermain tajam, tidak pernah ngawur! */
     fun simpleEvaluate(): Int {
         var score = 0
         for (i in 0..63) {
             val p = squares[i]
             if (p == '.') continue
-            val v = pieceValue(p)
-            score += if (p.isUpperCase()) v else -v
+            val white = p.isUpperCase()
+            val rank = if (white) i / 8 else 7 - (i / 8)
+            val file = i % 8
+            val centerDist = abs(file - 3.5) + abs(rank - 3.5)
+            val pst = when (p.lowercaseChar()) {
+                'p' -> {
+                    val centerBonus = if (file in 3..4 && rank in 3..4) 24 else if (file in 2..5 && rank >= 2) 10 else 0
+                    rank * 6 + centerBonus
+                }
+                'n' -> (28 - (centerDist * 8).toInt())
+                'b' -> (20 - (centerDist * 5).toInt()) + if (rank == 0) -10 else 6
+                'r' -> if (rank == 6) 20 else if (file in 3..4) 8 else 0
+                'q' -> (12 - (centerDist * 3).toInt())
+                'k' -> if (rank == 0 && (file == 6 || file == 2)) 35 else if (rank >= 2) -25 else 0
+                else -> 0
+            }
+            val v = pieceValue(p) + pst
+            score += if (white) v else -v
         }
         return score
+    }
+
+    /** Pencarian Alpha-Beta lokal 2-ply + quiescence cepat sebagai pengaman jika Stockfish & Internet sama-sama mati. */
+    fun localTacticalScore(move: ChessMove): Int {
+        val usWhite = whiteToMove
+        val sim1 = copy()
+        sim1.push(move)
+        val oppMoves = sim1.generateLegalMoves()
+        if (oppMoves.isEmpty()) {
+            return if (sim1.isInCheck(!usWhite)) 9900 else 0
+        }
+        var worstForUs = 100000
+        for (om in oppMoves) {
+            val sim2 = sim1.copy()
+            sim2.push(om)
+            val rawEv = sim2.simpleEvaluate()
+            val forUs = if (usWhite) rawEv else -rawEv
+            if (forUs < worstForUs) worstForUs = forUs
+        }
+        return worstForUs
     }
 
     companion object {

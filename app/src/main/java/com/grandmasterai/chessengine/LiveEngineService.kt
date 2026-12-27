@@ -209,6 +209,11 @@ class LiveEngineService : Service() {
 
     private fun loadSavedBoardRect() {
         val sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Abaikan koordinat lama dari versi sebelumnya agar detektor garis grid ±2px bekerja bersih!
+        if (sp.getInt("rect_ver", 0) < 2) {
+            hasManualRect = false
+            return
+        }
         if (sp.contains("rect_left")) {
             val l = sp.getFloat("rect_left", boardRect.left)
             val t = sp.getFloat("rect_top", boardRect.top)
@@ -225,6 +230,7 @@ class LiveEngineService : Service() {
         boardRect = RectF(rect)
         hasManualRect = manual
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt("rect_ver", 2)
             .putFloat("rect_left", rect.left)
             .putFloat("rect_top", rect.top)
             .putFloat("rect_right", rect.right)
@@ -608,7 +614,7 @@ class LiveEngineService : Service() {
      */
     private suspend fun captureStableCleanBoard(): Bitmap? {
         if (arrowsShowing) clearArrowsAndWaitClean()
-        delay(80)
+        delay(55)
         val prevCap = grabLatestCapBitmap(forceFresh = true) ?: return null
         val firstCrop = cropBoardFromCap(prevCap, boardRect)
         prevCap.recycle()
@@ -616,7 +622,7 @@ class LiveEngineService : Service() {
         var prevSig = recognizer.computeBoardSignature(prevBoard)
 
         for (attempt in 0 until 2) {
-            delay(75)
+            delay(55)
             val nextCap = grabLatestCapBitmap(forceFresh = true) ?: break
             val nextCrop = cropBoardFromCap(nextCap, boardRect)
             nextCap.recycle()
@@ -829,7 +835,7 @@ class LiveEngineService : Service() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             while (isActive) {
-                delay(70)
+                delay(55)
                 if (isPaused || isRescanning || calibrationView != null) continue
 
                 val capBmp = grabLatestCapBitmap(forceFresh = false) ?: continue

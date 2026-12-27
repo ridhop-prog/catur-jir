@@ -101,37 +101,23 @@ class BoardRecognizer(private val context: Context) {
                 }
 
                 if (coarseBestY >= 0 && coarseBestScore > 0.34f) {
-                    val sqStep = (size / 8f).toInt()
-                    val refineCenters = intArrayOf(coarseBestY, coarseBestY - sqStep, coarseBestY + sqStep)
-                    for (center in refineCenters) {
-                        val rStart = (center - coarseStep - 1).coerceAtLeast(minY)
-                        val rEnd = (center + coarseStep + 1).coerceAtMost(maxY)
-                        var ry = rStart
-                        while (ry <= rEnd) {
-                            val sc = scoreCheckerboard(pixels, sw, sh, left, ry, size)
-                            if (sc > bestScore) {
-                                bestScore = sc
-                                bestRect = RectF(left.toFloat(), ry.toFloat(), (left + size).toFloat(), (ry + size).toFloat())
-                            }
-                            ry += 2
+                    // Cari batas eksak ±1px dengan menyapu ±1 kotak penuh memakai detektor 7 garis grid horizontal + vertikal!
+                    val sqStep = (size / 8f).toInt().coerceAtLeast(16)
+                    val rStart = (coarseBestY - sqStep - 4).coerceAtLeast(minY)
+                    val rEnd = (coarseBestY + sqStep + 4).coerceAtMost(maxY)
+                    var ry = rStart
+                    while (ry <= rEnd) {
+                        val sc = scoreExactGridAlignment(pixels, sw, sh, left, ry, size)
+                        if (sc > bestScore) {
+                            bestScore = sc
+                            bestRect = RectF(left.toFloat(), ry.toFloat(), (left + size).toFloat(), (ry + size).toFloat())
                         }
-                    }
-                    // Refinement 1px tepat di sekitar titik terbaik
-                    val curBest = bestRect
-                    if (curBest != null && curBest.width().toInt() == size) {
-                        val cy = curBest.top.toInt()
-                        for (ry in (cy - 2).coerceAtLeast(minY)..(cy + 2).coerceAtMost(maxY)) {
-                            val sc = scoreCheckerboard(pixels, sw, sh, left, ry, size)
-                            if (sc > bestScore) {
-                                bestScore = sc
-                                bestRect = RectF(left.toFloat(), ry.toFloat(), (left + size).toFloat(), (ry + size).toFloat())
-                            }
-                        }
+                        ry += 1
                     }
                 }
 
-                // Early-exit: jika lebar 100% sudah sangat cocok (>= 0.76), tak perlu scan rasio lain!
-                if (bestScore >= 0.76f) break
+                // Early-exit jika rasio 1.0f sudah terkunci tajam pada 7 garis grid (>= 0.80)!
+                if (bestScore >= 0.80f) break
             }
         } else {
             val heightRatios = floatArrayOf(0.96f, 0.90f, 0.84f, 0.78f)
@@ -295,6 +281,98 @@ class BoardRecognizer(private val context: Context) {
         }
 
         return (consistencyRatio * 0.46f + altScore * 0.32f + (contrast / 140f).coerceAtMost(0.10f) + edgeBonus).coerceAtMost(1f)
+    }
+
+    /**
+     * Penyelaras batas eksak ±2px memakai 7 garis grid horizontal internal + 7 garis vertikal + tepi luar!
+     * Jika `top` meleset 4px saja, loncatan warna `yk-2` vs `yk+2` di 7 garis batas baris langsung jatuh ke 0!
+     */
+    private fun scoreExactGridAlignment(
+        pixels: IntArray,
+        sw: Int,
+        sh: Int,
+        left: Int,
+        top: Int,
+        size: Int
+    ): Float {
+        val base = scoreCheckerboard(pixels, sw, sh, left, top, size)
+        if (base < 0.35f) return 0f
+
+        val sq = size / 8f
+        val mLR = trimmedMean12InPlace(scLightR); val mLG = trimmedMean12InPlace(scLightG); val mLB = trimmedMean12InPlace(scLightB)
+        val mDR = trimmedMean12InPlace(scDarkR); val mDG = trimmedMean12InPlace(scDarkG); val mDB = trimmedMean12InPlace(scDarkB)
+        val contrast = (abs(mLR - mDR) + abs(mLG - mDG) + abs(mLB - mDB)) / 3f
+        val jumpThresh = max(10f, contrast * 0.45f)
+
+        // 1. Cek 7 garis batas baris internal (k = 1..7): 2px di atas vs 2px di bawah harus melompat Terang <-> Gelap!
+        var hHits = 0
+        for (k in 1..7) {
+            val yLine = (top + k * sq).toInt()
+            val yAbove = (yLine - 2).coerceIn(0, sh - 1) * sw
+            val yBelow = (yLine + 2).coerceIn(0, sh - 1) * sw
+            for (c in 0..7) {
+                val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
+                val ca = pixels[yAbove + px]
+                val cb = pixels[yBelow + px]
+                val d = (abs(pxR(ca) - pxR(cb)) + abs(pxG(ca) - pxG(cb)) + abs(pxB(ca) - pxB(cb))) / 3f
+                if (d >= jumpThresh) hHits++
+            }
+        }
+        val hGridScore = hHits / 56f
+
+        // 2. Cek 7 garis batas kolom internal (k = 1..7): memastikan lebar/rasio papan juga presisi ±2px!
+        var vHits = 0
+        for (k in 1..7) {
+            val xLine = (left + k * sq).toInt()
+            val xL = (xLine - 2).coerceIn(0, sw - 1)
+            val xR = (xLine + 2).coerceIn(0, sw - 1)
+            for (r in 0..7) {
+                val py = (top + (r + 0.14f) * sq).toInt().coerceIn(0, sh - 1) * sw
+                val cl = pixels[py + xL]
+                val cr = pixels[py + xR]
+                val d = (abs(pxR(cl) - pxR(cr)) + abs(pxG(cl) - pxG(cr)) + abs(pxB(cl) - pxB(cr))) / 3f
+                if (d >= jumpThresh) vHits++
+            }
+        }
+        val vGridScore = vHits / 56f
+
+        // 3. Cek tepi atas (top-2 di luar vs top+3 di dalam baris 0) & tepi bawah (bot-3 di dalam baris 7 vs bot+2 di luar)
+        var outerHits = 0
+        var outerTotal = 0
+        if (top >= 3) {
+            val yOut = (top - 2).coerceAtLeast(0) * sw
+            val yIn = (top + 3).coerceAtMost(sh - 1) * sw
+            for (c in 0..7) {
+                val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
+                val cOut = pixels[yOut + px]
+                val cIn = pixels[yIn + px]
+                val dEdge = (abs(pxR(cOut) - pxR(cIn)) + abs(pxG(cOut) - pxG(cIn)) + abs(pxB(cOut) - pxB(cIn))) / 3f
+                val dInL = (abs(pxR(cIn) - mLR) + abs(pxG(cIn) - mLG) + abs(pxB(cIn) - mLB)) / 3f
+                val dInD = (abs(pxR(cIn) - mDR) + abs(pxG(cIn) - mDG) + abs(pxB(cIn) - mDB)) / 3f
+                val inMatchesRow0 = if (c and 1 == 0) (dInL < dInD && dInL < 38f) else (dInD < dInL && dInD < 38f)
+                if (dEdge >= 12f && inMatchesRow0) outerHits++
+                outerTotal++
+            }
+        }
+        val bot = top + size
+        if (bot + 3 < sh) {
+            val yIn = (bot - 3).coerceAtLeast(0) * sw
+            val yOut = (bot + 2).coerceAtMost(sh - 1) * sw
+            for (c in 0..7) {
+                val px = (left + (c + 0.88f) * sq).toInt().coerceIn(0, sw - 1)
+                val cIn = pixels[yIn + px]
+                val cOut = pixels[yOut + px]
+                val dEdge = (abs(pxR(cOut) - pxR(cIn)) + abs(pxG(cOut) - pxG(cIn)) + abs(pxB(cOut) - pxB(cIn))) / 3f
+                val dInL = (abs(pxR(cIn) - mLR) + abs(pxG(cIn) - mLG) + abs(pxB(cIn) - mLB)) / 3f
+                val dInD = (abs(pxR(cIn) - mDR) + abs(pxG(cIn) - mDG) + abs(pxB(cIn) - mDB)) / 3f
+                val inMatchesRow7 = if ((7 + c) and 1 == 0) (dInL < dInD && dInL < 38f) else (dInD < dInL && dInD < 38f)
+                if (dEdge >= 12f && inMatchesRow7) outerHits++
+                outerTotal++
+            }
+        }
+        val outerScore = if (outerTotal > 0) outerHits.toFloat() / outerTotal else 0.5f
+
+        return (base * 0.36f + hGridScore * 0.34f + vGridScore * 0.14f + outerScore * 0.16f).coerceAtMost(1f)
     }
 
     /**
