@@ -93,9 +93,11 @@ class LiveEngineService : Service() {
     private val frameSeq = AtomicLong(0L)
 
     private var arrowView: ArrowOverlayView? = null
+    private var arrowParams: WindowManager.LayoutParams? = null
     private var controlView: View? = null
     private var ctrlParams: WindowManager.LayoutParams? = null
     private var calibrationView: CalibrationOverlayView? = null
+    private var statusBarOffsetY: Int = -1
 
     private var miniBubbleRoot: View? = null
     private var expandedCardRoot: View? = null
@@ -410,10 +412,78 @@ class LiveEngineService : Service() {
         }
     }
 
+    private fun boardOverlayParams(rect: RectF): WindowManager.LayoutParams {
+        val w = rect.width().toInt().coerceAtLeast(100)
+        val h = rect.height().toInt().coerceAtLeast(100)
+        val yOffset = if (statusBarOffsetY > 0) statusBarOffsetY else 0
+        return WindowManager.LayoutParams(
+            w,
+            h,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.left.toInt().coerceAtLeast(0)
+            y = (rect.top.toInt() - yOffset).coerceAtLeast(0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
+    /** Perbarui posisi & ukuran jendela panah tepat di atas papan catur (di Main Thread) + kompensasi otomatis status bar! */
+    private fun syncArrowWindowOnUiThread(rect: RectF) {
+        val aView = arrowView ?: return
+        val p = arrowParams ?: return
+        val targetX = rect.left.toInt().coerceAtLeast(0)
+        val targetTopScreen = rect.top.toInt().coerceAtLeast(0)
+        val targetW = rect.width().toInt().coerceAtLeast(100)
+        val targetH = rect.height().toInt().coerceAtLeast(100)
+
+        // Deteksi otomatis apakah OEM menambahkan tinggi status bar ke params.y
+        if (statusBarOffsetY < 0 && aView.isAttachedToWindow) {
+            val loc = IntArray(2)
+            aView.getLocationOnScreen(loc)
+            val diff = loc[1] - p.y
+            statusBarOffsetY = if (diff in 1..220) diff else 0
+        }
+        val yOffset = if (statusBarOffsetY > 0) statusBarOffsetY else 0
+
+        p.x = targetX
+        p.y = (targetTopScreen - yOffset).coerceAtLeast(0)
+        p.width = targetW
+        p.height = targetH
+        try {
+            windowManager.updateViewLayout(aView, p)
+        } catch (_: Exception) {}
+    }
+
+    private fun flashLockBorderSafe(rect: RectF) {
+        val rectCopy = RectF(rect)
+        mainHandler.post {
+            syncArrowWindowOnUiThread(rectCopy)
+            arrowView?.renderLockBorderOnUiThread(
+                rectCopy.width().toInt().coerceAtLeast(100),
+                rectCopy.height().toInt().coerceAtLeast(100)
+            )
+        }
+        mainHandler.postDelayed({
+            if (!arrowsShowing) {
+                arrowView?.clearOnUiThread()
+            }
+        }, 550L)
+    }
+
     private fun setupOverlays() {
         val aView = ArrowOverlayView(this)
-        windowManager.addView(aView, fullScreenOverlayParams(touchable = false))
+        aView.visibility = View.INVISIBLE
+        val aParams = boardOverlayParams(boardRect)
+        windowManager.addView(aView, aParams)
         arrowView = aView
+        arrowParams = aParams
 
         val panel = LayoutInflater.from(this).inflate(R.layout.overlay_control_panel, null)
         val params = WindowManager.LayoutParams(
@@ -567,7 +637,9 @@ class LiveEngineService : Service() {
 
     private fun clearArrowsImmediate() {
         arrowsShowing = false
-        arrowView?.clearArrows()
+        mainHandler.post {
+            arrowView?.clearOnUiThread()
+        }
     }
 
     /** Hapus panah dan tunggu frame baru dari SurfaceFlinger masuk agar papan 100% bersih tanpa bekas panah! */
@@ -575,7 +647,9 @@ class LiveEngineService : Service() {
         if (!arrowsShowing) return
         val seqBefore = frameSeq.get()
         arrowsShowing = false
-        arrowView?.clearArrows()
+        mainHandler.post {
+            arrowView?.clearOnUiThread()
+        }
         var waited = 0
         while (waited < 110 && frameSeq.get() == seqBefore) {
             delay(15)
@@ -585,12 +659,22 @@ class LiveEngineService : Service() {
         imageReader?.let { drainLatestImage(it) }
     }
 
-    /** Gambar 3 panah lalu tunggu frame hasil render masuk sebelum menyimpan signature (anti deteksi palsu!). */
+    /** Gambar 3 panah di Main Thread lalu tunggu frame hasil render masuk sebelum menyimpan signature! */
     private suspend fun showArrowsAndSyncSignature(isFlipped: Boolean, arrows: List<EngineArrow>) {
         val seqBefore = frameSeq.get()
         lastArrows = arrows
         arrowsShowing = true
-        arrowView?.updateState(boardRect, isFlipped, arrows)
+        val rectCopy = RectF(boardRect)
+        val arrowsCopy = arrows.toList()
+        withContext(Dispatchers.Main) {
+            syncArrowWindowOnUiThread(rectCopy)
+            arrowView?.renderArrowsOnUiThread(
+                rectCopy.width().toInt().coerceAtLeast(100),
+                rectCopy.height().toInt().coerceAtLeast(100),
+                isFlipped,
+                arrowsCopy
+            )
+        }
         var waited = 0
         while (waited < 140 && frameSeq.get() == seqBefore) {
             delay(15)
@@ -691,7 +775,7 @@ class LiveEngineService : Service() {
                 val fullRect = capToFullRect(foundCap)
                 saveBoardRect(fullRect, manual = false)
                 boardLocked = true
-                arrowView?.flashBoardLocked(boardRect)
+                flashLockBorderSafe(boardRect)
 
                 val bmp = cropBoardFromCap(cap, boardRect)
                 cap.recycle()
@@ -880,7 +964,7 @@ class LiveEngineService : Service() {
                             boardLocked = true
                             lastBoardSig = 0L
                             lastAnalyzedFen = ""
-                            arrowView?.flashBoardLocked(boardRect)
+                            flashLockBorderSafe(boardRect)
                         }
                     }
                 }
