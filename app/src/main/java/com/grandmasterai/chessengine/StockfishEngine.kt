@@ -177,6 +177,61 @@ class StockfishEngine(private val context: Context) {
         val cp: Int
     )
 
+    /** Pencarian Stockfish native di fungsi terpisah dengan synchronized<Unit> agar 100% bebas error kompilasi. */
+    private fun runNativeSearch(
+        fen: String,
+        speedMode: SpeedMode,
+        legalMoveCount: Int,
+        sfScores: MutableMap<String, Int>
+    ): String? {
+        if (!ensureStarted()) return null
+        var found: String? = null
+        synchronized<Unit>(lock) {
+            try {
+                drainPendingOutput()
+                sendCmd("setoption name MultiPV value 1")
+                sendCmd("position fen $fen")
+                sendCmd("go depth ${speedMode.depth} movetime ${speedMode.moveTimeMs}")
+                val r1 = readSearchOutput(speedMode.moveTimeMs + 750L)
+                val bm1 = r1.bestMove
+                if (bm1 != null) {
+                    found = bm1
+                    r1.pvScores[1]?.let { sfScores[bm1] = it }
+                    if (legalMoveCount >= 2) {
+                        val mpv = min(3, legalMoveCount)
+                        sendCmd("setoption name MultiPV value $mpv")
+                        sendCmd("position fen $fen")
+                        sendCmd("go depth 9 movetime 35")
+                        val r2 = readSearchOutput(280L)
+                        if (r2.bestMove == null) {
+                            sendCmd("stop")
+                            readSearchOutput(120L)
+                        }
+                        for ((idx, mv) in r2.pvMoves) {
+                            val sc = r2.pvScores[idx]
+                            if (sc != null && !sfScores.containsKey(mv)) {
+                                sfScores[mv] = sc
+                            }
+                        }
+                    }
+                } else {
+                    sendCmd("stop")
+                    val afterStop = readSearchOutput(220L)
+                    val fallbackBm = afterStop.bestMove ?: r1.pvMoves[1]
+                    if (fallbackBm != null) {
+                        found = fallbackBm
+                        r1.pvScores[1]?.let { sfScores[fallbackBm] = it }
+                    } else {
+                        close()
+                    }
+                }
+            } catch (_: Exception) {
+                close()
+            }
+        }
+        return found
+    }
+
     suspend fun analyzeThreeArrows(board: ChessBoard, speedMode: SpeedMode): List<EngineArrow> =
         withContext(Dispatchers.IO) {
             if (!board.hasValidKings()) return@withContext emptyList()
@@ -194,58 +249,8 @@ class StockfishEngine(private val context: Context) {
             }
 
             val sfScores = mutableMapOf<String, Int>()
-            var sfBestUci: String? = null
-
             // 1. Coba Stockfish Native ARM64 Offline dulu (dengan non-blocking timeout!)
-            if (ensureStarted()) {
-                synchronized(lock) {
-                    try {
-                        drainPendingOutput()
-                        // Tahap 1: Single-PV fokus 100% node -> Panah Biru paling tajam!
-                        sendCmd("setoption name MultiPV value 1")
-                        sendCmd("position fen $fen")
-                        sendCmd("go depth ${speedMode.depth} movetime ${speedMode.moveTimeMs}")
-                        val r1 = readSearchOutput(speedMode.moveTimeMs + 750L)
-                        val bm1 = r1.bestMove
-                        if (bm1 != null) {
-                            sfBestUci = bm1
-                            r1.pvScores[1]?.let { sfScores[bm1] = it }
-                            // Tahap 2: MultiPV=3 super kilat (35ms) HANYA jika Tahap 1 selesai bersih!
-                            if (legalMoves.size >= 2) {
-                                val mpv = min(3, legalMoves.size)
-                                sendCmd("setoption name MultiPV value $mpv")
-                                sendCmd("position fen $fen")
-                                sendCmd("go depth 9 movetime 35")
-                                val r2 = readSearchOutput(280L)
-                                if (r2.bestMove == null) {
-                                    sendCmd("stop")
-                                    readSearchOutput(120L)
-                                }
-                                for ((idx, mv) in r2.pvMoves) {
-                                    val sc = r2.pvScores[idx]
-                                    if (sc != null && !sfScores.containsKey(mv)) {
-                                        sfScores[mv] = sc
-                                    }
-                                }
-                            }
-                        } else {
-                            // Timeout bersih: kirim stop lalu pastikan proses tidak macet
-                            sendCmd("stop")
-                            val afterStop = readSearchOutput(220L)
-                            val fallbackBm = afterStop.bestMove ?: r1.pvMoves[1]
-                            if (fallbackBm != null) {
-                                sfBestUci = fallbackBm
-                                r1.pvScores[1]?.let { sfScores[fallbackBm] = it }
-                            } else {
-                                close()
-                            }
-                        }
-                    } catch (_: Exception) {
-                        close()
-                    }
-                    Unit
-                }
-            }
+            var sfBestUci: String? = runNativeSearch(fen, speedMode, legalMoves.size, sfScores)
 
             // 2. Fallback Cloud API paralel jika Stockfish native tidak jalan
             if (sfBestUci == null) {

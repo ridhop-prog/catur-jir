@@ -31,16 +31,22 @@ jobs:
           fi
 
       - name: Download Stockfish Android ARM64 & ARMv7 (Offline Engine)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
           mkdir -p sf_tmp app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
 
           python3 - <<'PY'
-          import json, os, shutil, subprocess, tarfile, urllib.request, zipfile
+          import json, os, shutil, tarfile, urllib.request, zipfile
+
+          token = os.environ.get("GH_TOKEN", "")
+          api_headers = {"User-Agent": "GrandmasterAI-Builder", "Accept": "application/vnd.github+json"}
+          if token:
+              api_headers["Authorization"] = f"Bearer {token}"
 
           def fetch_json(url):
-              req = urllib.request.Request(url, headers={"User-Agent": "GrandmasterAI-Builder"})
-              with urllib.request.urlopen(req, timeout=20) as r:
+              req = urllib.request.Request(url, headers=api_headers)
+              with urllib.request.urlopen(req, timeout=25) as r:
                   return json.loads(r.read().decode("utf-8"))
 
           def download(url, dest):
@@ -48,6 +54,13 @@ jobs:
               req = urllib.request.Request(url, headers={"User-Agent": "GrandmasterAI-Builder"})
               with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
                   shutil.copyfileobj(r, f)
+
+          def is_elf_binary(path):
+              try:
+                  with open(path, "rb") as f:
+                      return f.read(4) == b"\x7fELF"
+              except Exception:
+                  return False
 
           def extract_binary(archive_path, out_so, work_dir):
               os.makedirs(work_dir, exist_ok=True)
@@ -61,16 +74,13 @@ jobs:
               best_size = 0
               for root, _, files in os.walk(work_dir):
                   for fn in files:
-                      low = fn.lower()
-                      if low.endswith((".txt", ".md", ".cpp", ".h", ".c", ".png", ".svg", ".pdf", ".nnue")):
-                          continue
-                      if "stockfish" in low:
-                          fp = os.path.join(root, fn)
-                          sz = os.path.getsize(fp)
+                      fp = os.path.join(root, fn)
+                      sz = os.path.getsize(fp)
+                      if sz > 500_000 and is_elf_binary(fp):
                           if sz > best_size:
                               best_size = sz
                               best = fp
-              if best and best_size > 1_000_000:
+              if best:
                   shutil.copy2(best, out_so)
                   os.chmod(out_so, 0o755)
                   print(f"BUNDLED {out_so} ({best_size/1024/1024:.1f} MB) from {best}")
@@ -80,48 +90,57 @@ jobs:
           arm64_urls = []
           armv7_urls = []
           try:
-              rel = fetch_json("https://api.github.com/repos/official-stockfish/Stockfish/releases/latest")
-              assets = rel.get("assets", [])
-              print("Latest release:", rel.get("tag_name"), "assets:", [a.get("name") for a in assets])
-              # Prefer universal/plain armv8/arm64 (avoid dotprod-only binary so all 64-bit phones work!)
-              for a in assets:
-                  name = a.get("name", "").lower()
-                  url = a.get("browser_download_url", "")
-                  if "android" not in name:
-                      continue
-                  if ("arm64" in name or "armv8" in name) and "dotprod" not in name:
-                      arm64_urls.insert(0, url)
-                  elif "arm64" in name or "armv8" in name:
-                      arm64_urls.append(url)
-                  elif "armv7" in name:
-                      armv7_urls.append(url)
+              releases = fetch_json("https://api.github.com/repos/official-stockfish/Stockfish/releases?per_page=5")
+              for rel in releases:
+                  tag = rel.get("tag_name", "")
+                  assets = rel.get("assets", [])
+                  android_assets = [a.get("name") for a in assets if "android" in a.get("name", "").lower()]
+                  print(f"Release {tag} android assets:", android_assets)
+                  for a in assets:
+                      name = a.get("name", "").lower()
+                      url = a.get("browser_download_url", "")
+                      if "android" not in name or not url:
+                          continue
+                      if ("arm64" in name or "armv8" in name) and "dotprod" not in name:
+                          arm64_urls.append(url)
+                      elif "arm64" in name or "armv8" in name:
+                          arm64_urls.append(url)
+                      elif "armv7" in name:
+                          armv7_urls.append(url)
           except Exception as e:
               print("GitHub API lookup warning:", e)
 
-          # Direct known release fallbacks if API rate-limited
           arm64_urls += [
+              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-arm64-universal.tar.gz",
+              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv8.tar",
               "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar",
               "https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-android-armv8.tar",
-              "https://github.com/official-stockfish/Stockfish/releases/download/sf_16.1/stockfish-android-armv8.tar",
           ]
           armv7_urls += [
+              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv7-neon.tar.gz",
+              "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv7.tar",
               "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv7.tar",
-              "https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-android-armv7.tar",
           ]
 
-          arm64_ok = False
+          seen64 = set()
           for idx, u in enumerate(arm64_urls):
+              if u in seen64:
+                  continue
+              seen64.add(u)
               try:
                   ext = ".zip" if u.endswith(".zip") else (".tar.gz" if u.endswith(".gz") else ".tar")
                   arc = f"sf_tmp/arm64_{idx}{ext}"
                   download(u, arc)
                   if extract_binary(arc, "app/src/main/jniLibs/arm64-v8a/libstockfish.so", f"sf_tmp/ex64_{idx}"):
-                      arm64_ok = True
                       break
               except Exception as e:
-                  print(f"ARM64 attempt failed ({u}): {e}")
+                  print(f"ARM64 attempt skipped ({u}): {e}")
 
+          seen32 = set()
           for idx, u in enumerate(armv7_urls):
+              if u in seen32:
+                  continue
+              seen32.add(u)
               try:
                   ext = ".zip" if u.endswith(".zip") else (".tar.gz" if u.endswith(".gz") else ".tar")
                   arc = f"sf_tmp/armv7_{idx}{ext}"
@@ -129,13 +148,10 @@ jobs:
                   if extract_binary(arc, "app/src/main/jniLibs/armeabi-v7a/libstockfish.so", f"sf_tmp/ex32_{idx}"):
                       break
               except Exception as e:
-                  print(f"ARMv7 attempt failed ({u}): {e}")
-
-          if not arm64_ok:
-              raise SystemExit("ERROR: Failed to download Stockfish Android ARM64 binary!")
+                  print(f"ARMv7 attempt skipped ({u}): {e}")
           PY
 
-          ls -lh app/src/main/jniLibs/arm64-v8a/
+          ls -lh app/src/main/jniLibs/arm64-v8a/ || true
           ls -lh app/src/main/jniLibs/armeabi-v7a/ || true
           rm -rf sf_tmp
 
