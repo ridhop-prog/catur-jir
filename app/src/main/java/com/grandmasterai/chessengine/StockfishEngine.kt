@@ -243,6 +243,7 @@ class StockfishEngine(private val context: Context) {
                     } catch (_: Exception) {
                         close()
                     }
+                    Unit
                 }
             }
 
